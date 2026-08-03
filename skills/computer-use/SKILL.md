@@ -24,21 +24,38 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
 | `clipboard_read` / `clipboard_write` | 剪贴板读写 |
 | `window_list` / `window_activate` | 窗口枚举 / 激活 |
 
-## 感知策略（严格按此顺序，重要）
+## 感知策略（决策树，严格按此顺序）
 
-1. **标准桌面应用 → `get_ui_tree`**（资源管理器、设置、IDE、浏览器等）
-   - 默认已自动剔除装饰节点（无名称、不可点击、非容器）
-   - 树仍大时：`filter: "clickable,named"` 或 `summary: true`（仅高层结构，体积最小）
-   - 返回的 `stats`（walked/clickable/named）可判断是否需要缩小范围
-2. **需要读大量文字 → `ocr_screen`**（日志、文档、聊天记录、视频帧）
-3. **标准控件 + 自绘文字混合 → `get_screen_elements`**（UIA 拿不到 Name 时 OCR 自动补全）
-4. **Electron / 游戏 / 纯图像界面 → `vlm_perceive`**（本地视觉模型识别元素和坐标，需要先启动 llama-server，见 README）
-   - 传 `hwnd` 只看某个窗口（窗口隐藏/最小化时会提示先 `window_activate`）
-   - `mode: "elements"` 返回结构化元素列表（含屏幕坐标，可直接 `mouse_click`）；`mode: "describe"` 返回文字描述
-5. **仅当以上都不可用 → `screenshot` + 多模态**（需要视觉判断的复杂场景）
-   - 先截小区域（width/height）避免全屏大图
+```
+第 1 步  get_ui_tree ── 标准桌面应用（资源管理器/设置/IDE/浏览器/记事本）
+          │  ├─ stats.clickable > 0 或 named 多 → 直接基于元素操作 ✓
+          │  └─ stats 异常（clickable=0、named≈0、count 很小、walked 很少）
+          │        → 说明 UIA 薄弱，进第 2 步
+第 2 步  get_screen_elements ── 混合界面（控件 + 自绘文字）
+          │  ├─ 元素+文字够用 → 基于结果操作 ✓
+          │  └─ 拿不到可交互控件（全是 Pane/Custom）→ 进第 3 步
+第 3 步  ocr_screen ── 纯文字场景（日志/文档/聊天记录/视频帧）
+          │  └─ 需要理解布局/图标/视觉状态 → 进第 4 步
+第 4 步  vlm_perceive ── Electron 应用、游戏、图表、自绘 UI、任何视觉判断
+第 5 步  screenshot + 多模态 ── 最终兑底（VLM 不可用时）
+```
 
-> 已知分层效果：Electron 应用（网易云等）UIA 树常常只有几个 Pane、`clickable: 0`，OCR 只能补文字；`vlm_perceive` 能识别出播放/音量等真实按钮。
+**必须用 `vlm_perceive` 的信号**（命中任一即可，不用犹豫）：
+
+- `get_ui_tree` 的 `stats.clickable == 0` 或 `count` 明显小于界面上可见控件数
+- 窗口标题/进程是 Electron 应用（网易云、VS Code、FlClash、Discord 等）
+- 内容是游戏画面、视频帧、图表、图像、照片
+- OCR 结果零散且无法理解布局
+
+**不要用 VLM 的场景**：标准控件树可用时（VLM 慢且贵：单次推理 30-40 秒 + 占用 7GB 显存）。
+
+**VLM 失败时的降级顺序**：
+
+1. 看错误信息中的 Fallback 提示（已分类：启动失败/显存不足/模型缺失/超时/不可达）
+2. 可快速自救：`vlm_server status` → 必要时 `vlm_server start` → 重试一次
+3. 仍失败 → 降级 `get_screen_elements`（混合界面）或 `ocr_screen`（纯文字）
+4. 最终兑底：`screenshot` + 用多模态能力读图
+5. 显存不足时：提示用户关应用，或换更小模型 profile（README 有显存推荐表）
 
 ## 元素定位（点击的鲁棒方式）
 

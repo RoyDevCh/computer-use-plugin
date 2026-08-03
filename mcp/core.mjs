@@ -96,7 +96,26 @@ export async function runTool(name, args = {}) {
       a.height = a.height ?? wh;
       delete a.hwnd;
     }
-    return vlmPerceive(a);
+    try {
+      return await vlmPerceive(a);
+    } catch (err) {
+      // classify failures and give the main model a clear next step
+      const msg = String(err?.message ?? err);
+      let hint;
+      if (/llama-server exited|not become ready|not reachable|not found - install/i.test(msg))
+        hint = "VLM server did not start. Fallback options: retry once (vlm_server start), check ~/.computer-use/config.json (vlm.profiles.<name>.model/mmproj paths), or fall back to get_screen_elements / ocr_screen / screenshot for perception.";
+      else if (/VRAM|free VRAM/i.test(msg))
+        hint = "Not enough VRAM for the VLM. Fallback options: close heavy apps, set a lower gpu_layers for this profile, switch to a smaller model profile, or fall back to get_screen_elements / screenshot.";
+      else if (/model files missing/i.test(msg))
+        hint = "VLM model files are not downloaded. See README 'VRAM and model recommendations' for download links, or fall back to get_screen_elements / screenshot meanwhile.";
+      else if (/abort|timeout|timed out/i.test(msg))
+        hint = "VLM request timed out. Fallback options: retry with a smaller region (width/height), use mode:'describe' instead of 'elements', or fall back to get_screen_elements / screenshot.";
+      else if (/ECONNREFUSED|fetch failed/i.test(msg))
+        hint = "VLM server unreachable. Fallback options: vlm_server start then retry, or fall back to get_screen_elements / screenshot.";
+      else
+        hint = "Fallback options: retry once, then fall back to get_screen_elements / ocr_screen / screenshot for perception.";
+      throw new Error(`${msg}. ${hint}`);
+    }
   }
   if (name === "vlm_server") {
     const cfg = resolveVlmConfig(args.profile);
@@ -305,12 +324,27 @@ export async function ensureVlmServer(cfg) {
   if (!bin) throw new Error("llama-server.exe not found - install llama.cpp or start the VLM server manually");
 
   // safety: refuse to start when VRAM is nearly exhausted (this previously
-  // caused an OOM system hang with the 7B model + mmproj on a 16GB GPU)
+  // caused an OOM system hang with the 7B model + mmproj on a 16GB GPU).
+  // With moderate headroom we auto-reduce GPU layers instead of refusing.
   const freeVramMb = await freeVramMB();
+  const gpuLayers = Number(cfg.gpu_layers ?? 99);
   if (freeVramMb >= 0 && freeVramMb < 4096) {
     throw new Error(
-      `Not enough free VRAM to start the VLM server (only ${Math.round(freeVramMb / 1024)}GB free of 16GB). Close some applications or reduce vlm.gpu_layers in ~/.computer-use/config.json.`
+      `Not enough free VRAM to start the VLM server (only ${Math.round(freeVramMb / 1024)}GB free). ` +
+      `Fallback options: close some applications, reduce vlm.profiles.<profile>.gpu_layers, ` +
+      `or switch to a smaller model profile (e.g. Qwen2.5-VL-3B) - see README VRAM table.`
     );
+  }
+  let effectiveGpuLayers = gpuLayers;
+  if (freeVramMb >= 0 && freeVramMb < 6144 && gpuLayers > 40) {
+    // ~5GB free: offload fewer layers to GPU so the model fits with headroom
+    effectiveGpuLayers = Math.floor(gpuLayers / 2);
+    try {
+      fs.appendFileSync(
+        path.join(STATE_DIR, "vlm.log"),
+        `${new Date().toISOString()} low VRAM (${Math.round(freeVramMb / 1024)}GB free): reduced -ngl ${gpuLayers} -> ${effectiveGpuLayers}\n`
+      );
+    } catch {}
   }
 
   const modelsDir = path.join(os.homedir(), ".computer-use", "models");
@@ -325,7 +359,7 @@ export async function ensureVlmServer(cfg) {
     "--mmproj", mmproj,
     "--host", "127.0.0.1",
     "--port", String(port),
-    "-ngl", String(cfg.gpu_layers ?? 99),
+    "-ngl", String(effectiveGpuLayers),
     "-c", String(cfg.ctx_size ?? 8192),
     "--log-file", path.join(STATE_DIR, "models", "llama-server.log"),
   ];

@@ -188,6 +188,30 @@ powershell -File scripts/start-vlm.ps1        # 默认 127.0.0.1:8080
 
 冷启动约 **4-5 秒**（llama-server 加载 Q4_K_M 主模型 + mmproj）。mmproj 用 **Q8_0**（853MB，比 f16 省 37% 体积）即可；连续调用（间隔 < idle）复用服务器零开销。
 
+### VRAM 与模型推荐
+
+| 显存 | 推荐模型（profile） | 量化组合 | 约占用 | 说明 |
+| --- | --- | --- | --- | --- |
+| 24GB+ | Qwen2.5-VL-7B | Q8_0 主模型 + Q8_0 mmproj | ~11GB | 质量最好，可开大 ctx |
+| **16GB** | **Qwen2.5-VL-7B** | **Q4_K_M + Q8_0 mmproj** | **~7GB** | **推荐组合**（本机配置），留足系统余量 |
+| 12GB | Qwen2.5-VL-7B | Q4_K_M + Q8_0 mmproj，`gpu_layers` 调低 | ~6GB | 自动降层也够 |
+| 8GB | Qwen2.5-VL-3B | Q4_K_M + Q8_0 mmproj | ~3.5GB | 轻量快速 |
+| 6GB | Qwen2.5-VL-3B | Q3_K_M | ~2.5GB | 勉强可用 |
+
+3B 模型下载（同样来自 Unsloth + ggml-org）：
+
+```bash
+curl -L -o ~/.computer-use/models/Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf \
+  "https://hf-mirror.com/unsloth/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
+curl -L -o ~/.computer-use/models/mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf \
+  "https://hf-mirror.com/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf"
+```
+
+**显存不足时的自动处理**（插件内置）：
+
+- 空闲显存 < 4GB → 拒绝启动，错误信息给出降级建议（关应用 / 降 gpu_layers / 换小模型）
+- 空闲显存 4-6GB 且 `gpu_layers` 较高 → **自动减半 GPU 层数**（部分层跑 CPU），不拒绝
+
 ### 使用
 
 - `vlm_perceive {hwnd}` — 只看某个窗口（窗口隐藏时会提示先 `window_activate`）
