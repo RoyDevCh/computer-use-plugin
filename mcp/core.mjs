@@ -246,6 +246,41 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "get_ui_tree",
+    label: "Get UI Tree",
+    description:
+      "Get the accessibility tree (UI Automation) of the foreground window (or hwnd) as a flat list of elements with id, parent, name, type, rect [left,top,right,bottom], enabled and clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. Returns a hash for change detection: pass the previous hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        max_depth: { type: "integer", description: "Max tree depth (default 6)" },
+        max_elements: { type: "integer", description: "Max elements returned (default 150)" },
+        include_ids: { type: "boolean", description: "Include automation_id and class name (more verbose)" },
+        hash: { type: "string", description: "Hash from a previous call; if unchanged, elements are omitted" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ocr_screen",
+    label: "OCR Screen",
+    description:
+      "Recognize text on screen (or in a region) using the built-in Windows OCR engine and return lines with bounding boxes. Cheaper than a screenshot when only text matters; combine with get_ui_tree when the UI tree is unavailable (images, games, custom-painted UI).",
+    parameters: {
+      type: "object",
+      properties: {
+        x: { type: "integer", description: "Region left" },
+        y: { type: "integer", description: "Region top" },
+        width: { type: "integer", description: "Region width" },
+        height: { type: "integer", description: "Region height" },
+        path: { type: "string", description: "OCR an existing image file instead of the screen" },
+        lang: { type: "string", description: "OCR language tag, e.g. zh-Hans (default: user profile languages)" },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export const TOOL_MAP = Object.fromEntries(TOOLS.map((t) => [t.name, t]));

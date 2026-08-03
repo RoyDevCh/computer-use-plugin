@@ -18,6 +18,8 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Web.Extensions
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 
 $csharp = @"
 using System;
@@ -26,8 +28,10 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 
 public static class ComputerUseNative
@@ -122,6 +126,16 @@ public static class ComputerUseNative
     {
         object o;
         if (d != null && d.TryGetValue(key, out o) && o != null) return Convert.ToString(o);
+        return def;
+    }
+
+    static bool GetBool(IDictionary<string, object> d, string key, bool def)
+    {
+        object o;
+        if (d != null && d.TryGetValue(key, out o) && o != null)
+        {
+            try { return Convert.ToBoolean(o); } catch { }
+        }
         return def;
     }
 
@@ -421,6 +435,147 @@ public static class ComputerUseNative
         return new Dictionary<string, object>{{"ok", true},{"hwnd", target.ToInt64()},{"title", GetWindowTitle(target)}};
     }
 
+    // ------------------------------------------------- UI Automation tree
+    static string Md5Hex(string s)
+    {
+        using (var md5 = MD5.Create())
+        {
+            var bytes = md5.ComputeHash(Encoding.UTF8.GetBytes(s));
+            var sb = new StringBuilder();
+            foreach (var b in bytes) sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
+    static string UiTypeName(AutomationElement el)
+    {
+        try
+        {
+            string p = el.Current.ControlType.ProgrammaticName; // e.g. "ControlType.Button"
+            int idx = p.IndexOf('.');
+            return idx >= 0 ? p.Substring(idx + 1) : p;
+        }
+        catch { return "Unknown"; }
+    }
+
+    static bool UiClickable(AutomationElement el)
+    {
+        try
+        {
+            object p;
+            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out p)) return true;
+            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) return true;
+            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out p)) return true;
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out p)) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    static Dictionary<string, object> GetUiTree(IDictionary<string, object> args)
+    {
+        AutomationElement root;
+        long hwnd = GetInt(args, "hwnd", 0);
+        IntPtr fg = GetForegroundWindow();
+        if (hwnd != 0) root = AutomationElement.FromHandle(new IntPtr(hwnd));
+        else if (fg != IntPtr.Zero) root = AutomationElement.FromHandle(fg);
+        else root = AutomationElement.RootElement;
+        if (root == null) throw new Exception("no accessible root element");
+
+        long rootHwnd = 0;
+        try { rootHwnd = root.Current.NativeWindowHandle; } catch { }
+
+        int maxDepth = GetInt(args, "max_depth", 6);
+        int maxElements = GetInt(args, "max_elements", 150);
+        bool withIds = GetBool(args, "include_ids", false);
+        string wantHash = GetStr(args, "hash", "");
+
+        var sig = new StringBuilder();
+        var elements = new List<object>();
+        var queue = new Queue<object[]>(); // [element, depth, parentId]
+        queue.Enqueue(new object[] { root, 0, -1 });
+        int nextId = 0;
+
+        while (queue.Count > 0 && elements.Count < maxElements)
+        {
+            var cur = (object[])queue.Dequeue();
+            var el = (AutomationElement)cur[0];
+            int depth = (int)cur[1];
+            int parentId = (int)cur[2];
+            int myId = nextId++;
+
+            string name = "", type = "Unknown", cls = "", aid = "";
+            int l = 0, t = 0, r = 0, b = 0;
+            bool enabled = true, offscreen = false;
+            try
+            {
+                name = el.Current.Name ?? "";
+                type = UiTypeName(el);
+                var rect = el.Current.BoundingRectangle;
+                l = (int)rect.Left; t = (int)rect.Top; r = (int)rect.Right; b = (int)rect.Bottom;
+                enabled = el.Current.IsEnabled;
+                offscreen = el.Current.IsOffscreen;
+                if (withIds) { aid = el.Current.AutomationId ?? ""; cls = el.Current.ClassName ?? ""; }
+            }
+            catch { }
+
+            var entry = new Dictionary<string, object>();
+            entry["id"] = myId; entry["parent"] = parentId;
+            entry["name"] = name; entry["type"] = type;
+            entry["rect"] = new object[] { l, t, r, b };
+            entry["enabled"] = enabled;
+            entry["clickable"] = UiClickable(el);
+            if (withIds) { entry["automation_id"] = aid; entry["class"] = cls; }
+            elements.Add(entry);
+
+            sig.Append(myId).Append('|').Append(parentId).Append('|').Append(name).Append('|').Append(type)
+               .Append('|').Append(l).Append(',').Append(t).Append(',').Append(r).Append(',').Append(b)
+               .Append('|').Append(enabled).Append('|').Append(offscreen).Append(';');
+
+            if (depth < maxDepth && !offscreen)
+            {
+                try
+                {
+                    var children = el.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    foreach (AutomationElement child in children)
+                        queue.Enqueue(new object[] { child, depth + 1, myId });
+                }
+                catch { }
+            }
+        }
+
+        string hash = Md5Hex(sig.ToString());
+
+        // diff against the caller-provided hash or the last cached hash
+        string cacheFile = "";
+        try
+        {
+            string cacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".computer-use", "cache");
+            Directory.CreateDirectory(cacheDir);
+            cacheFile = Path.Combine(cacheDir, "ui_tree_" + rootHwnd + ".hash");
+        }
+        catch { }
+
+        string prevHash = "";
+        if (wantHash.Length == 0 && cacheFile.Length > 0)
+        {
+            try { prevHash = File.ReadAllText(cacheFile).Trim(); } catch { }
+        }
+        string baseline = wantHash.Length > 0 ? wantHash : prevHash;
+        bool unchanged = baseline.Length > 0 && baseline == hash;
+
+        try { if (cacheFile.Length > 0) File.WriteAllText(cacheFile, hash, Encoding.UTF8); } catch { }
+
+        var res = new Dictionary<string, object>();
+        res["hash"] = hash;
+        res["changed"] = !unchanged;
+        res["root_hwnd"] = rootHwnd;
+        res["count"] = elements.Count;
+        if (unchanged) res["elements"] = new List<object>();
+        else res["elements"] = elements;
+        return res;
+    }
+
     // --------------------------------------------------------------- entry
     public static string Process(string input)
     {
@@ -453,6 +608,7 @@ public static class ComputerUseNative
                 case "clipboard_write": result = ClipboardWrite(pargs); break;
                 case "window_list": result = WindowList(); break;
                 case "window_activate": result = WindowActivate(pargs); break;
+                case "get_ui_tree": result = GetUiTree(pargs); break;
                 default: throw new Exception("Unknown action: " + action);
             }
             var full = new Dictionary<string, object>{{"ok", true},{"action", action},{"data", result}};
@@ -467,7 +623,102 @@ public static class ComputerUseNative
 }
 "@
 
-Add-Type -TypeDefinition $csharp -ReferencedAssemblies @("System.Drawing.dll", "System.Windows.Forms.dll", "System.Web.Extensions.dll")
+# Resolve GAC assembly paths for Add-Type (UIAutomation lives in the GAC).
+function Get-GacAssembly([string]$name) {
+    foreach ($root in @("C:\Windows\Microsoft.NET\assembly\GAC_MSIL", "C:\Windows\assembly\GAC_MSIL")) {
+        if (Test-Path $root) {
+            $hit = Get-ChildItem $root -Recurse -Filter "$name.dll" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if ($hit) { return $hit }
+        }
+    }
+    return $null
+}
+
+Add-Type -TypeDefinition $csharp -ReferencedAssemblies @(
+    "System.Drawing.dll",
+    "System.Windows.Forms.dll",
+    "System.Web.Extensions.dll",
+    (Get-GacAssembly "WindowsBase"),
+    (Get-GacAssembly "UIAutomationClient"),
+    (Get-GacAssembly "UIAutomationTypes")
+)
+
+# ------------------------------------------------------------------ OCR
+# Windows built-in OCR (WinRT Windows.Media.Ocr) - no external packages.
+function Invoke-WinOcr {
+    param([string]$imagePath, [string]$lang)
+
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    function Await($WinRtTask, $ResultType) {
+        $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+        $netTask = $asTask.Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        $netTask.Result
+    }
+
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imagePath)) ([Windows.Storage.StorageFile])
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+
+    $engine = $null
+    if ($lang) {
+        try { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language $lang)) } catch { $engine = $null }
+    }
+    if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+    if (-not $engine) { throw "No OCR language available (install a language pack in Windows settings)" }
+
+    $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $lines = @()
+    foreach ($line in $result.Lines) {
+        $words = @()
+        foreach ($w in $line.Words) {
+            $r = $w.BoundingRect
+            $words += ,@{ text = $w.Text; x = [int]$r.X; y = [int]$r.Y; w = [int]$r.Width; h = [int]$r.Height }
+        }
+        $lines += ,@{ text = $line.Text; words = $words }
+    }
+    return @{ ok = $true; language = $engine.RecognizerLanguage.LanguageTag; path = $imagePath; lines = $lines }
+}
+
+function Invoke-ScreenOcr($a) {
+    $path = $null
+    if ($a -and $a.path) { $path = $a.path }
+    $temp = $false
+    if (-not $path) {
+        $path = Join-Path $env:TEMP ("cu-ocr-" + [guid]::NewGuid().ToString("N") + ".png")
+        $shotArgs = @{ path = $path }
+        if ($a) {
+            if ($a.x -ne $null) { $shotArgs.x = [int]$a.x }
+            if ($a.y -ne $null) { $shotArgs.y = [int]$a.y }
+            if ($a.width -ne $null) { $shotArgs.width = [int]$a.width }
+            if ($a.height -ne $null) { $shotArgs.height = [int]$a.height }
+        }
+        $shotReq = @{ action = "screenshot"; args = $shotArgs } | ConvertTo-Json -Compress -Depth 6
+        $shot = [ComputerUseNative]::Process($shotReq) | ConvertFrom-Json
+        if (-not $shot.ok) { throw "screenshot failed: $($shot.error)" }
+        $temp = $true
+    }
+    try {
+        $lang = $null
+        if ($a) { $lang = $a.lang }
+        return (Invoke-WinOcr -imagePath $path -lang $lang)
+    }
+    finally {
+        if ($temp) { Remove-Item $path -ErrorAction SilentlyContinue }
+    }
+}
 
 # ------------------------------------------------------------- line daemon
 while ($true) {
@@ -476,9 +727,15 @@ while ($true) {
     $line = $line.Trim()
     if ($line.Length -eq 0) { continue }
     try {
-        $out = [ComputerUseNative]::Process($line)
+        $req = $line | ConvertFrom-Json
+        if ($req.action -eq 'ocr_screen') {
+            $ocrResult = Invoke-ScreenOcr $req.args
+            $out = @{ ok = $true; action = 'ocr_screen'; data = $ocrResult } | ConvertTo-Json -Compress -Depth 8
+        } else {
+            $out = [ComputerUseNative]::Process($line)
+        }
     } catch {
-        $out = '{"ok":false,"error":"' + $_.Exception.Message.Replace('"','''') + '"}'
+        $out = '{"ok":false,"error":"' + $_.Exception.Message.Replace('"', "'") + '"}'
     }
     [Console]::Out.WriteLine($out)
     [Console]::Out.Flush()

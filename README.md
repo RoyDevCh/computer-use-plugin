@@ -12,13 +12,20 @@
 
 ## 功能
 
+### 感知（结构化优先，按性价比排序）
+- `get_ui_tree` — **首选**：UI Automation 可访问性控件树（name/type/rect/clickable），毫秒级、token 极低、坐标精确；内置 hash 差分（传上次 hash 可跳过未变化的树）
+- `ocr_screen` — Windows 内置 OCR：屏幕/区域文字 + 坐标（零依赖，支持中文）
+- `screenshot` — 全屏/区域截屏（PNG），供多模态查看，仅在前两者不可用时使用
 - `screen_info` — 多显示器虚拟屏幕布局、光标位置、前台窗口
-- `screenshot` — 全屏/区域截屏（PNG），返回文件路径
+
+### 操作
 - `mouse_move` / `mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` — 完整鼠标控制
 - `key_type` — Unicode 安全键入（中文、emoji 均可）
 - `key_press` — 组合键（`ctrl+c`、`alt+tab`…）
 - `clipboard_read` / `clipboard_write` — 剪贴板读写
 - `window_list` / `window_activate` — 窗口枚举与激活
+
+**感知模式选择**：标准应用（资源管理器、设置、IDE、浏览器）优先 `get_ui_tree` → 纯文字场景用 `ocr_screen` → 游戏/自绘 UI/需要视觉判断时才截屏给多模态模型。
 
 ## 架构
 
@@ -78,11 +85,20 @@ node install.mjs        # 安装到 ~/.pi/agent/extensions/
 
 ## 使用示例（Kimi / pi 对话）
 
-- "截取整个屏幕并保存，然后描述你看到了什么"
+- "获取当前窗口的 UI 树，找到保存按钮并点击"（get_ui_tree → mouse_click）
+- "读取这个窗口里所有文字"（ocr_screen）
+- "截取整个屏幕并保存，然后描述你看到了什么"（screenshot → read）
 - "把鼠标移到坐标 (800, 450) 并双击"
 - "在记事本里输入 '你好，世界'，然后按 ctrl+s 保存"
 - "列出所有打开的窗口，找到 Chrome 并激活它"
 - "把剪贴板内容读出来，替换其中 xxx 再写回去"
+
+## 缓存与差分
+
+`get_ui_tree` 每次返回一个内容哈希：
+
+- 传上次的 `hash` 参数：树未变化时返回 `{"changed": false, "elements": []}`，省 token
+- 不传时自动与上次调用对比（服务端缓存于 `~/.computer-use/cache/`）
 
 ## 安全警告
 
