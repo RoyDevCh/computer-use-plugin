@@ -1,0 +1,95 @@
+# computer-use-plugin
+
+让 AI agent 直接操作你的 Windows 电脑：**截图、移动/点击鼠标、键盘输入、读写剪贴板、窗口管理**。
+
+一个核心（`mcp/control.ps1`，纯 Win32 API），同时服务所有 agent：
+
+| 使用方 | 集成方式 |
+| --- | --- |
+| **Kimi Code CLI / Kimi 桌面端** | 官方插件格式（`kimi.plugin.json` 声明 MCP server），`/plugins install` 即装即用 |
+| **pi** | 自动安装扩展（`registerTool` 注册全部 16 个工具） |
+| **任何支持 MCP 的 agent**（Claude Desktop、Cursor、其他） | 直接配置 stdio MCP server |
+
+## 功能
+
+- `screen_info` — 多显示器虚拟屏幕布局、光标位置、前台窗口
+- `screenshot` — 全屏/区域截屏（PNG），返回文件路径
+- `mouse_move` / `mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` — 完整鼠标控制
+- `key_type` — Unicode 安全键入（中文、emoji 均可）
+- `key_press` — 组合键（`ctrl+c`、`alt+tab`…）
+- `clipboard_read` / `clipboard_write` — 剪贴板读写
+- `window_list` / `window_activate` — 窗口枚举与激活
+
+## 架构
+
+```
+computer-use-plugin/
+├── kimi.plugin.json           # Kimi Code 插件 manifest（声明 MCP server + skill）
+├── skills/computer-use/       # Kimi 侧使用指南（sessionStart 自动加载）
+├── mcp/
+│   ├── server.mjs             # MCP stdio server（JSON-RPC 2.0）
+│   ├── cli.mjs                # 单次调用 CLI（pi 扩展的入口）
+│   ├── core.mjs               # 工具定义（MCP / pi 共享）
+│   └── win/control.ps1        # Windows 控制核心
+│                              #   PowerShell + Add-Type 内存编译 C#（SendInput 等 Win32 API）
+│                              #   常驻行协议进程，零外部依赖、无签名/安装问题
+├── pi/computer-use.extension.ts  # pi 扩展模板（install.mjs 注入路径后安装）
+└── install.mjs                # 一键安装：pi 扩展 + 验证 + Kimi 指引
+```
+
+**为什么不用编译好的 exe？** 这台机器（以及很多企业环境）启用了 Smart App Control / WDAC，会阻止未签名的可执行文件。`control.ps1` 用 `Add-Type` 在内存中编译 C#，不落盘任何可执行文件，任何 Windows 10/11 开箱即用。MCP server 以常驻方式驱动它，编译只发生一次。
+
+## 安装
+
+要求：Windows 10/11，Node.js ≥ 18（仅 MCP server 需要）。
+
+### pi
+
+```bash
+node install.mjs        # 安装到 ~/.pi/agent/extensions/
+# 然后在 pi 内 /reload 或重启
+```
+
+### Kimi Code CLI / Kimi 桌面端
+
+在 Kimi TUI 中：
+
+```
+/plugins install https://github.com/RoyDevCh/computer-use-plugin
+/reload
+```
+
+（本地未发布时可用 `/plugins install C:\路径\computer-use-plugin`）
+
+安装后可在对话中直接说："截个屏看看现在屏幕上有啥"，或查看 `/plugins` 里的 Computer Use 插件详情。插件启用时 `skills/computer-use` 的规范会自动注入。
+
+### 其他 MCP 客户端
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "node",
+      "args": ["C:/path/to/computer-use-plugin/mcp/server.mjs"]
+    }
+  }
+}
+```
+
+## 使用示例（Kimi / pi 对话）
+
+- "截取整个屏幕并保存，然后描述你看到了什么"
+- "把鼠标移到坐标 (800, 450) 并双击"
+- "在记事本里输入 '你好，世界'，然后按 ctrl+s 保存"
+- "列出所有打开的窗口，找到 Chrome 并激活它"
+- "把剪贴板内容读出来，替换其中 xxx 再写回去"
+
+## 安全警告
+
+- 本插件**真实控制你的鼠标、键盘和剪贴板**，任何获得 agent 控制权的恶意提示词都可能操作你的电脑。
+- 截图可能包含敏感信息（密码、聊天记录等），截图默认保存在 `~/.computer-use/screenshots/`。
+- 建议在可信会话中使用，并提醒 agent：涉及删除、提交、支付等不可逆操作前必须征得用户确认。
+
+## License
+
+MIT

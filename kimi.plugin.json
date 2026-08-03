@@ -1,0 +1,27 @@
+{
+  "name": "computer-use",
+  "version": "0.1.0",
+  "description": "Computer use tools for Kimi Code: screenshot, mouse, keyboard, clipboard and window control on the local Windows machine",
+  "keywords": ["computer-use", "mcp", "automation", "desktop", "gui"],
+  "author": "RoyDevCh",
+  "license": "MIT",
+  "homepage": "https://github.com/RoyDevCh/computer-use-plugin",
+  "interface": {
+    "displayName": "Computer Use",
+    "shortDescription": "控制本机电脑：截图 / 鼠标 / 键盘 / 剪贴板 / 窗口",
+    "longDescription": "让 Kimi 直接操作你的 Windows 电脑：截屏观察屏幕、移动并点击鼠标、键入文本和快捷键、读写剪贴板、列出并激活窗口。核心通过 MCP server 提供，同样可被其他支持 MCP 的 agent 复用。",
+    "developerName": "RoyDevCh",
+    "websiteURL": "https://github.com/RoyDevCh/computer-use-plugin"
+  },
+  "mcpServers": {
+    "computer-use": {
+      "command": "node",
+      "args": ["./mcp/server.mjs"],
+      "cwd": "."
+    }
+  },
+  "skills": "./skills/",
+  "sessionStart": {
+    "skill": "computer-use"
+  }
+}
