@@ -476,8 +476,10 @@ public static class ComputerUseNative
     {
         AutomationElement root;
         long hwnd = GetInt(args, "hwnd", 0);
+        string scope = GetStr(args, "scope", "foreground"); // "foreground" | "desktop"
         IntPtr fg = GetForegroundWindow();
-        if (hwnd != 0) root = AutomationElement.FromHandle(new IntPtr(hwnd));
+        if (scope == "desktop") root = AutomationElement.RootElement;
+        else if (hwnd != 0) root = AutomationElement.FromHandle(new IntPtr(hwnd));
         else if (fg != IntPtr.Zero) root = AutomationElement.FromHandle(fg);
         else root = AutomationElement.RootElement;
         if (root == null) throw new Exception("no accessible root element");
@@ -487,26 +489,46 @@ public static class ComputerUseNative
 
         int maxDepth = GetInt(args, "max_depth", 6);
         int maxElements = GetInt(args, "max_elements", 150);
+        int maxWalk = GetInt(args, "max_walk", 3000);
         bool withIds = GetBool(args, "include_ids", false);
         string wantHash = GetStr(args, "hash", "");
 
+        // filter: comma list of "clickable", "enabled", "named", "visible", or control types (e.g. Button,MenuItem)
+        string filter = GetStr(args, "filter", "");
+        var filterTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool fClickable = false, fEnabled = false, fNamed = false, fVisible = false;
+        foreach (string part in filter.Split(','))
+        {
+            string ft = part.Trim();
+            if (ft.Length == 0) continue;
+            if (ft == "clickable") fClickable = true;
+            else if (ft == "enabled") fEnabled = true;
+            else if (ft == "named") fNamed = true;
+            else if (ft == "visible") fVisible = true;
+            else filterTypes.Add(ft);
+        }
+        bool hasFilter = filter.Length > 0;
+
         var sig = new StringBuilder();
         var elements = new List<object>();
-        var queue = new Queue<object[]>(); // [element, depth, parentId]
-        queue.Enqueue(new object[] { root, 0, -1 });
+        var queue = new Queue<object[]>(); // [element, depth, parentId, path]
+        queue.Enqueue(new object[] { root, 0, -1, "0" });
         int nextId = 0;
+        int walked = 0;
 
-        while (queue.Count > 0 && elements.Count < maxElements)
+        while (queue.Count > 0 && elements.Count < maxElements && walked < maxWalk)
         {
             var cur = (object[])queue.Dequeue();
+            walked++;
             var el = (AutomationElement)cur[0];
             int depth = (int)cur[1];
             int parentId = (int)cur[2];
+            string myPath = (string)cur[3];
             int myId = nextId++;
 
             string name = "", type = "Unknown", cls = "", aid = "";
             int l = 0, t = 0, r = 0, b = 0;
-            bool enabled = true, offscreen = false;
+            bool enabled = true, offscreen = false, clickable = false;
             try
             {
                 name = el.Current.Name ?? "";
@@ -515,30 +537,51 @@ public static class ComputerUseNative
                 l = (int)rect.Left; t = (int)rect.Top; r = (int)rect.Right; b = (int)rect.Bottom;
                 enabled = el.Current.IsEnabled;
                 offscreen = el.Current.IsOffscreen;
+                clickable = UiClickable(el);
                 if (withIds) { aid = el.Current.AutomationId ?? ""; cls = el.Current.ClassName ?? ""; }
             }
             catch { }
 
-            var entry = new Dictionary<string, object>();
-            entry["id"] = myId; entry["parent"] = parentId;
-            entry["name"] = name; entry["type"] = type;
-            entry["rect"] = new object[] { l, t, r, b };
-            entry["enabled"] = enabled;
-            entry["clickable"] = UiClickable(el);
-            if (withIds) { entry["automation_id"] = aid; entry["class"] = cls; }
-            elements.Add(entry);
+            bool include = true;
+            if (hasFilter)
+            {
+                if (fClickable && !clickable) include = false;
+                if (fEnabled && !enabled) include = false;
+                if (fNamed && name.Length == 0) include = false;
+                if (fVisible && offscreen) include = false;
+                if (filterTypes.Count > 0 && !filterTypes.Contains(type)) include = false;
+            }
 
-            sig.Append(myId).Append('|').Append(parentId).Append('|').Append(name).Append('|').Append(type)
-               .Append('|').Append(l).Append(',').Append(t).Append(',').Append(r).Append(',').Append(b)
-               .Append('|').Append(enabled).Append('|').Append(offscreen).Append(';');
+            if (include)
+            {
+                var entry = new Dictionary<string, object>();
+                entry["id"] = myId; entry["parent"] = parentId;
+                entry["path"] = myPath;
+                entry["name"] = name; entry["type"] = type;
+                entry["rect"] = new object[] { l, t, r, b };
+                entry["enabled"] = enabled;
+                entry["clickable"] = clickable;
+                if (withIds) { entry["automation_id"] = aid; entry["class"] = cls; }
+                elements.Add(entry);
 
+                sig.Append(myId).Append('|').Append(parentId).Append('|').Append(myPath).Append('|')
+                   .Append(name).Append('|').Append(type)
+                   .Append('|').Append(l).Append(',').Append(t).Append(',').Append(r).Append(',').Append(b)
+                   .Append('|').Append(enabled).Append('|').Append(offscreen).Append('|').Append(clickable).Append(';');
+            }
+
+            // walk children regardless of filter so index paths stay stable
             if (depth < maxDepth && !offscreen)
             {
                 try
                 {
                     var children = el.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    int ci = 0;
                     foreach (AutomationElement child in children)
-                        queue.Enqueue(new object[] { child, depth + 1, myId });
+                    {
+                        queue.Enqueue(new object[] { child, depth + 1, myId, myPath + "." + ci });
+                        ci++;
+                    }
                 }
                 catch { }
             }
@@ -546,25 +589,8 @@ public static class ComputerUseNative
 
         string hash = Md5Hex(sig.ToString());
 
-        // diff against the caller-provided hash or the last cached hash
-        string cacheFile = "";
-        try
-        {
-            string cacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".computer-use", "cache");
-            Directory.CreateDirectory(cacheDir);
-            cacheFile = Path.Combine(cacheDir, "ui_tree_" + rootHwnd + ".hash");
-        }
-        catch { }
-
-        string prevHash = "";
-        if (wantHash.Length == 0 && cacheFile.Length > 0)
-        {
-            try { prevHash = File.ReadAllText(cacheFile).Trim(); } catch { }
-        }
-        string baseline = wantHash.Length > 0 ? wantHash : prevHash;
-        bool unchanged = baseline.Length > 0 && baseline == hash;
-
-        try { if (cacheFile.Length > 0) File.WriteAllText(cacheFile, hash, Encoding.UTF8); } catch { }
+        // diff ONLY against the caller-provided hash; no hash means full tree always.
+        bool unchanged = wantHash.Length > 0 && wantHash == hash;
 
         var res = new Dictionary<string, object>();
         res["hash"] = hash;
@@ -573,6 +599,102 @@ public static class ComputerUseNative
         res["count"] = elements.Count;
         if (unchanged) res["elements"] = new List<object>();
         else res["elements"] = elements;
+        return res;
+    }
+
+    static Dictionary<string, object> GetUiElement(IDictionary<string, object> args)
+    {
+        long hwnd = GetInt(args, "hwnd", 0);
+        AutomationElement root;
+        IntPtr fg = GetForegroundWindow();
+        if (hwnd != 0) root = AutomationElement.FromHandle(new IntPtr(hwnd));
+        else if (fg != IntPtr.Zero) root = AutomationElement.FromHandle(fg);
+        else root = AutomationElement.RootElement;
+        if (root == null) throw new Exception("no accessible root element");
+
+        long rootHwnd = 0;
+        try { rootHwnd = root.Current.NativeWindowHandle; } catch { }
+
+        string path = GetStr(args, "path", "");
+        string automationId = GetStr(args, "automation_id", "");
+        string name = GetStr(args, "name", "");
+        string type = GetStr(args, "type", "");
+
+        AutomationElement target = null;
+
+        if (path.Length > 0)
+        {
+            // navigate by stable index path, e.g. "0.2.5.1"
+            AutomationElement cur = root;
+            bool ok = true;
+            string[] segs = path.Split('.');
+            for (int i = 1; i < segs.Length && ok; i++)
+            {
+                int idx;
+                if (!int.TryParse(segs[i], out idx)) { ok = false; break; }
+                try
+                {
+                    var children = cur.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    if (idx < 0 || idx >= children.Count) { ok = false; break; }
+                    cur = children[idx];
+                }
+                catch { ok = false; break; }
+            }
+            if (ok) target = cur;
+        }
+        else if (automationId.Length > 0 || name.Length > 0)
+        {
+            // BFS match on automation_id / name (+ optional type)
+            var queue = new Queue<AutomationElement>();
+            queue.Enqueue(root);
+            int walked = 0;
+            while (queue.Count > 0 && walked < 3000)
+            {
+                walked++;
+                var el = queue.Dequeue();
+                string elName = "", elAid = "", elType = "";
+                try { elName = el.Current.Name ?? ""; elAid = el.Current.AutomationId ?? ""; elType = UiTypeName(el); } catch { }
+                bool match = true;
+                if (automationId.Length > 0 && elAid != automationId) match = false;
+                if (name.Length > 0 && elName != name) match = false;
+                if (type.Length > 0 && !string.Equals(elType, type, StringComparison.OrdinalIgnoreCase)) match = false;
+                if (match) { target = el; break; }
+                try
+                {
+                    var children = el.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    foreach (AutomationElement child in children) queue.Enqueue(child);
+                }
+                catch { }
+            }
+        }
+
+        if (target == null) return new Dictionary<string, object>{{ "found", false },{ "root_hwnd", rootHwnd }};
+
+        string name2 = "", type2 = "Unknown", cls2 = "", aid2 = "";
+        int l = 0, t = 0, r = 0, b = 0;
+        bool enabled = true, clickable = false;
+        try
+        {
+            name2 = target.Current.Name ?? "";
+            type2 = UiTypeName(target);
+            var rect = target.Current.BoundingRectangle;
+            l = (int)rect.Left; t = (int)rect.Top; r = (int)rect.Right; b = (int)rect.Bottom;
+            enabled = target.Current.IsEnabled;
+            clickable = UiClickable(target);
+            aid2 = target.Current.AutomationId ?? "";
+            cls2 = target.Current.ClassName ?? "";
+        }
+        catch { }
+
+        var res = new Dictionary<string, object>();
+        res["found"] = true;
+        res["root_hwnd"] = rootHwnd;
+        res["name"] = name2; res["type"] = type2;
+        res["rect"] = new object[] { l, t, r, b };
+        res["enabled"] = enabled;
+        res["clickable"] = clickable;
+        res["automation_id"] = aid2;
+        res["class"] = cls2;
         return res;
     }
 
@@ -609,6 +731,7 @@ public static class ComputerUseNative
                 case "window_list": result = WindowList(); break;
                 case "window_activate": result = WindowActivate(pargs); break;
                 case "get_ui_tree": result = GetUiTree(pargs); break;
+                case "get_ui_element": result = GetUiElement(pargs); break;
                 default: throw new Exception("Unknown action: " + action);
             }
             var full = new Dictionary<string, object>{{"ok", true},{"action", action},{"data", result}};
@@ -720,6 +843,94 @@ function Invoke-ScreenOcr($a) {
     }
 }
 
+# ---------------------------------------------------- UI + OCR fusion
+function Get-LineRect($line) {
+    if (-not $line.words -or $line.words.Count -eq 0) { return $null }
+    $minX = [int]::MaxValue; $minY = [int]::MaxValue; $maxX = 0; $maxY = 0
+    foreach ($w in $line.words) {
+        $x = [int]$w.x; $y = [int]$w.y; $x2 = $x + [int]$w.w; $y2 = $y + [int]$w.h
+        if ($x -lt $minX) { $minX = $x }; if ($y -lt $minY) { $minY = $y }
+        if ($x2 -gt $maxX) { $maxX = $x2 }; if ($y2 -gt $maxY) { $maxY = $y2 }
+    }
+    return @($minX, $minY, $maxX, $maxY)
+}
+
+function Test-PointInRect([double]$px, [double]$py, $rect) {
+    return ($px -ge $rect[0]) -and ($px -le $rect[2]) -and ($py -ge $rect[1]) -and ($py -le $rect[3])
+}
+
+function Get-OverlapArea($a, $b) {
+    $w = [Math]::Max(0.0, [Math]::Min([double]$a[2], [double]$b[2]) - [Math]::Max([double]$a[0], [double]$b[0]))
+    $h = [Math]::Max(0.0, [Math]::Min([double]$a[3], [double]$b[3]) - [Math]::Max([double]$a[1], [double]$b[1]))
+    return $w * $h
+}
+
+function Invoke-ScreenElements($a) {
+    # 1. UI tree (with automation ids)
+    $treeArgs = @{ max_depth = 6; max_elements = 250; include_ids = $true }
+    if ($a -and $a.hwnd) { $treeArgs.hwnd = [int]$a.hwnd }
+    $treeReq = @{ action = 'get_ui_tree'; args = $treeArgs } | ConvertTo-Json -Compress -Depth 6
+    $tree = [ComputerUseNative]::Process($treeReq) | ConvertFrom-Json
+    if (-not $tree.ok) { throw "get_ui_tree failed: $($tree.error)" }
+
+    # 2. OCR over the window region (root element rect)
+    $ocrArgs = @{}
+    if ($tree.data.elements.Count -gt 0) {
+        $er = $tree.data.elements[0].rect
+        if ($er -and $er.Count -ge 4 -and ([int]$er[2] - [int]$er[0]) -gt 0) {
+            $ocrArgs.x = [int]$er[0]; $ocrArgs.y = [int]$er[1]
+            $ocrArgs.width = [int]$er[2] - [int]$er[0]; $ocrArgs.height = [int]$er[3] - [int]$er[1]
+        }
+    }
+    $ocr = Invoke-ScreenOcr $ocrArgs
+    if (-not $ocr.ok) { $ocr = @{ ok = $false; lines = @() } }
+
+    # 3. merge: fill empty UIA names from overlapping OCR lines
+    $elements = @()
+    foreach ($e in $tree.data.elements) {
+        $er = @([double]$e.rect[0], [double]$e.rect[1], [double]$e.rect[2], [double]$e.rect[3])
+        $best = $null; $bestOverlap = 0
+        foreach ($line in $ocr.lines) {
+            $lr = Get-LineRect $line
+            if (-not $lr) { continue }
+            $ov = Get-OverlapArea $er $lr
+            if ($ov -gt $bestOverlap) { $bestOverlap = $ov; $best = $line }
+        }
+        $name = [string]$e.name
+        if ($name.Length -eq 0 -and $best) {
+            $area = [Math]::Max(1, ([int]$er[2] - [int]$er[0]) * ([int]$er[3] - [int]$er[1]))
+            if (($bestOverlap / $area) -gt 0.3) { $name = [string]$best.text }
+        }
+        $elements += ,@{
+            id = $e.id; parent = $e.parent; path = $e.path
+            name = $name; type = $e.type; rect = $e.rect
+            enabled = $e.enabled; clickable = $e.clickable
+            automation_id = $e.automation_id; class = $e.class
+        }
+    }
+
+    # 4. OCR lines not covered by any element (e.g. custom-painted text)
+    $ocrOnly = @()
+    foreach ($line in $ocr.lines) {
+        $lr = Get-LineRect $line
+        if (-not $lr) { continue }
+        $cx = ($lr[0] + $lr[2]) / 2; $cy = ($lr[1] + $lr[3]) / 2
+        $covered = $false
+        foreach ($e in $elements) {
+            $er = @([double]$e.rect[0], [double]$e.rect[1], [double]$e.rect[2], [double]$e.rect[3])
+            if (Test-PointInRect $cx $cy $er) { $covered = $true; break }
+        }
+        if (-not $covered) { $ocrOnly += ,@{ text = [string]$line.text; rect = $lr } }
+    }
+
+    return @{
+        ok = $true
+        window = @{ hwnd = $tree.data.root_hwnd; hash = $tree.data.hash; title = $tree.data.elements[0].name }
+        elements = $elements
+        ocr_only = $ocrOnly
+    }
+}
+
 # ------------------------------------------------------------- line daemon
 while ($true) {
     $line = [Console]::In.ReadLine()
@@ -731,6 +942,9 @@ while ($true) {
         if ($req.action -eq 'ocr_screen') {
             $ocrResult = Invoke-ScreenOcr $req.args
             $out = @{ ok = $true; action = 'ocr_screen'; data = $ocrResult } | ConvertTo-Json -Compress -Depth 8
+        } elseif ($req.action -eq 'get_screen_elements') {
+            $fusionResult = Invoke-ScreenElements $req.args
+            $out = @{ ok = $true; action = 'get_screen_elements'; data = $fusionResult } | ConvertTo-Json -Compress -Depth 10
         } else {
             $out = [ComputerUseNative]::Process($line)
         }

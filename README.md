@@ -13,10 +13,15 @@
 ## 功能
 
 ### 感知（结构化优先，按性价比排序）
-- `get_ui_tree` — **首选**：UI Automation 可访问性控件树（name/type/rect/clickable），毫秒级、token 极低、坐标精确；内置 hash 差分（传上次 hash 可跳过未变化的树）
+- `get_ui_tree` — **首选**：UI Automation 可访问性控件树（id/parent/**path 稳定索引**/name/type/rect/clickable），支持 `filter`（clickable/enabled/named/控件类型）、`scope`（foreground/desktop）、`max_walk` 防爆；hash 差分（显式传上次 hash 可跳过未变化树）
+- `get_ui_element` — 按稳定定位器（**path** / automation_id / name+type）重新定位元素，返回最新坐标，配合点击使用（UI 移动后不依赖旧坐标）
+- `get_screen_elements` — **融合感知**：UIA 树 + OCR 一次调用合并（空 Name 用 OCR 补全，未覆盖的 OCR 行单独返回 `ocr_only`）
 - `ocr_screen` — Windows 内置 OCR：屏幕/区域文字 + 坐标（零依赖，支持中文）
 - `screenshot` — 全屏/区域截屏（PNG），供多模态查看，仅在前两者不可用时使用
 - `screen_info` — 多显示器虚拟屏幕布局、光标位置、前台窗口
+
+**感知模式选择**：标准应用（资源管理器、设置、IDE、浏览器）优先 `get_ui_tree` → 纯文字场景用 `ocr_screen` → 混合界面用 `get_screen_elements` → 游戏/自绘 UI/需要视觉判断时才截屏给多模态模型。
+**点击流程**：`get_ui_tree` 拿定位器 → （UI 变化后）`get_ui_element` 刷新坐标 → 取 rect 中心 `mouse_click`。
 
 ### 操作
 - `mouse_move` / `mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` — 完整鼠标控制
@@ -95,10 +100,7 @@ node install.mjs        # 安装到 ~/.pi/agent/extensions/
 
 ## 缓存与差分
 
-`get_ui_tree` 每次返回一个内容哈希：
-
-- 传上次的 `hash` 参数：树未变化时返回 `{"changed": false, "elements": []}`，省 token
-- 不传时自动与上次调用对比（服务端缓存于 `~/.computer-use/cache/`）
+`get_ui_tree` 每次返回一个内容哈希：**显式传**上次的 `hash` 参数时，树未变化则返回 `{"changed": false, "elements": []}`（省 token）；不传 hash 时总是返回完整树。
 
 ## 安全警告
 

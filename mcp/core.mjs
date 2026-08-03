@@ -250,15 +250,48 @@ export const TOOLS = [
     name: "get_ui_tree",
     label: "Get UI Tree",
     description:
-      "Get the accessibility tree (UI Automation) of the foreground window (or hwnd) as a flat list of elements with id, parent, name, type, rect [left,top,right,bottom], enabled and clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. Returns a hash for change detection: pass the previous hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
+      "Get the accessibility tree (UI Automation) of a window as a flat list: id, parent, path (stable index path like 0.2.5.1), name, type, rect [left,top,right,bottom], enabled, clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. Use filter to shrink the result (e.g. filter: 'clickable,named' or 'Button,MenuItem'). Pass the previous call's hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
     parameters: {
       type: "object",
       properties: {
         hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        scope: { type: "string", enum: ["foreground", "desktop"], description: "Tree root: foreground window (default) or whole desktop" },
         max_depth: { type: "integer", description: "Max tree depth (default 6)" },
         max_elements: { type: "integer", description: "Max elements returned (default 150)" },
+        max_walk: { type: "integer", description: "Max nodes walked (default 3000)" },
+        filter: { type: "string", description: "Comma list: clickable, enabled, named, visible, or control types e.g. 'Button,MenuItem'" },
         include_ids: { type: "boolean", description: "Include automation_id and class name (more verbose)" },
         hash: { type: "string", description: "Hash from a previous call; if unchanged, elements are omitted" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_ui_element",
+    label: "Get UI Element",
+    description:
+      "Locate a UI element by stable locator and return its FRESH geometry. Use path (from get_ui_tree, e.g. '0.2.5.1') for the most robust re-location after the UI moved, or automation_id / name (+ optional type) as fallback. Click using the returned rect center rather than stale coordinates.",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        path: { type: "string", description: "Stable index path from get_ui_tree, e.g. '0.2.5.1'" },
+        automation_id: { type: "string", description: "AutomationId to match" },
+        name: { type: "string", description: "Exact element name to match" },
+        type: { type: "string", description: "Control type to narrow the match (e.g. Button)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_screen_elements",
+    label: "Get Screen Elements",
+    description:
+      "Fused perception: UI Automation tree + OCR in one call. UIA elements get OCR text filled in when their Name is empty (common for custom-painted text), and OCR lines not covered by any element are returned separately as ocr_only. Use when a window mixes standard controls with text that UIA cannot see. More expensive than get_ui_tree alone (includes OCR).",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
       },
       additionalProperties: false,
     },
