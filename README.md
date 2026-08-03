@@ -116,12 +116,27 @@ powershell -File scripts/start-vlm.ps1        # 默认 127.0.0.1:8080
   "vlm": {
     "base_url": "http://127.0.0.1:8080/v1",
     "model": "C:\\Users\\you\\.computer-use\\models\\Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-    "timeout_ms": 240000
+    "timeout_ms": 240000,
+    "idle_shutdown_ms": 300000,
+    "gpu_layers": 99,
+    "ctx_size": 8192
   }
 }
 ```
 
 模型名与 llama-server 返回的 `/v1/models` 一致（通常是 gguf 完整路径）。支持任何 OpenAI 兼容端点（ollama 的 `qwen2.5vl` 也可用）。
+
+### 生命周期（按需启动 / 闲置关闭）
+
+- `vlm_perceive` 调用时自动启动 server（如果没在跑），约 6 秒就绪
+- 闲置 `idle_shutdown_ms`（默认 5 分钟）后自动释放显存：
+  - 下次任何 vlm 调用会先清理闲置 server 再（按需）重新启动
+  - MCP server 常驻模式下有定时器自动清理，无需等下一次调用
+- `vlm_server` 工具：`status` / `start` / `stop` 手动管理
+- 安全保护：
+  - 启动前检查显存余量（< 4GB 拒绝启动，防止 OOM 卡死）
+  - 停止后 10 秒内禁止重新启动（等待 Vulkan 驱动释放显存）
+  - 连续调用（间隔 < idle）复用 server，无重启开销
 
 ### 使用
 

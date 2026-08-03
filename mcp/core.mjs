@@ -1,6 +1,6 @@
 // core.mjs - shared tool definitions and invocation for computer-use plugin.
 // Used by both server.mjs (MCP stdio server) and cli.mjs (single-shot CLI).
-import { spawn } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import os from "node:os";
@@ -96,6 +96,17 @@ export async function runTool(name, args = {}) {
     }
     return vlmPerceive(a);
   }
+  if (name === "vlm_server") {
+    const cfg = loadConfig().vlm ?? {};
+    const action = args.action ?? "status";
+    if (action === "status") return vlmServerStatus(cfg);
+    if (action === "start") {
+      await ensureVlmServer(cfg);
+      return { ok: true, ...(await vlmServerStatus(cfg)) };
+    }
+    if (action === "stop") return stopVlmServer(cfg);
+    throw new Error(`Unknown vlm_server action: ${action} (use status|start|stop)`);
+  }
   return runAction(name, args);
 }
 
@@ -103,13 +114,273 @@ export async function runTool(name, args = {}) {
 // VLM perception (local llama.cpp server, OpenAI-compatible API)
 // ---------------------------------------------------------------------------
 const CONFIG_PATH = path.join(os.homedir(), ".computer-use", "config.json");
+const STATE_DIR = path.join(os.homedir(), ".computer-use");
+const ACTIVITY_FILE = path.join(STATE_DIR, "vlm-activity");
+const PID_FILE = path.join(STATE_DIR, "vlm.pid");
+const LASTSTOP_FILE = path.join(STATE_DIR, "vlm-laststop");
 
-function loadConfig() {
+let vlmProc = null; // llama-server child spawned by this process (MCP server mode)
+
+export function loadConfig() {
   try {
     return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
   } catch {
     return {};
   }
+}
+
+// ---------------------------------------------------------------------------
+// VLM server lifecycle: auto-start on demand, idle auto-shutdown.
+// ---------------------------------------------------------------------------
+async function vlmServerAliveOnce(cfg) {
+  try {
+    const r = await fetch(`${cfg.base_url}/models`, { signal: AbortSignal.timeout(2000) });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function vlmServerAlive(cfg) {
+  // retry: llama-server may be busy right after a long inference
+  for (let i = 0; i < 3; i++) {
+    if (await vlmServerAliveOnce(cfg)) return true;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return false;
+}
+
+function touchActivity() {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const now = new Date();
+    fs.utimesSync(ACTIVITY_FILE, now, now);
+  } catch {
+    try { fs.writeFileSync(ACTIVITY_FILE, String(Date.now())); } catch {}
+  }
+}
+
+// Lazy idle cleanup: node on Windows kills child processes when the parent
+// exits (job object), so a detached watchdog cannot outlive the cli process.
+// Instead we check staleness at the start of every vlm-related call and stop
+// the server if it has been idle past the threshold. Continuous calls (within
+// the idle window) reuse the running server.
+export async function cleanupIdleServer(cfg) {
+  const idleMs = Number(cfg.idle_shutdown_ms ?? 300_000);
+  if (idleMs <= 0) return false; // keep-alive mode
+  if (!(await vlmServerAliveOnce(cfg))) return false;
+  const last = (() => {
+    try {
+      return fs.existsSync(ACTIVITY_FILE) ? fs.statSync(ACTIVITY_FILE).mtimeMs : 0;
+    } catch {
+      return 0;
+    }
+  })();
+  if (Date.now() - last > idleMs) {
+    await stopVlmServer(cfg);
+    return true;
+  }
+  return false;
+}
+
+async function findLlamaServer() {
+  const byPath = await new Promise((resolve) => {
+    execFile("where", ["llama-server"], { windowsHide: true }, (err, stdout) =>
+      resolve(err ? "" : stdout.trim().split(/\r?\n/)[0])
+    );
+  });
+  if (byPath) return byPath;
+  const winget = await new Promise((resolve) => {
+    execFile(
+      "powershell",
+      ["-NoProfile", "-Command", `Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter llama-server.exe -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName`],
+      { windowsHide: true },
+      (err, stdout) => resolve(err ? "" : stdout.trim())
+    );
+  });
+  return winget || "";
+}
+
+async function findPidOnPort(port) {
+  return new Promise((resolve) => {
+    execFile(
+      "netstat",
+      ["-ano"],
+      { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) return resolve(0);
+        const m = stdout.split(/\r?\n/).find((l) => l.includes(`:${port}`) && l.includes("LISTENING"));
+        const mm = m && m.trim().split(/\s+/).pop();
+        resolve(mm ? Number(mm) : 0);
+      }
+    );
+  });
+}
+
+async function ensureVlmServer(cfg) {
+  const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
+  const port = new URL(baseUrl).port || 8080;
+
+  // lazy idle cleanup: stop a stale server before (re)starting
+  await cleanupIdleServer(cfg);
+
+  // safety: avoid rapid start/stop cycles - the previous stop may still be
+  // releasing VRAM (Vulkan driver cleanup), which caused system hangs before
+  try {
+    const lastStop = Number(fs.readFileSync(LASTSTOP_FILE, "utf8").trim()) || 0;
+    const wait = lastStop + 10_000 - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  } catch {}
+
+  if (await vlmServerAlive(cfg)) {
+    touchActivity();
+    // adopt an existing server: record its pid so the idle watchdog can
+    // shut it down later (skipped if we cannot determine the pid)
+    let adopted = 0;
+    try {
+      adopted = Number(fs.readFileSync(PID_FILE, "utf8").trim()) || 0;
+    } catch {}
+    if (!adopted) {
+      const p = await findPidOnPort(port);
+      if (p) {
+        adopted = p;
+        try { fs.writeFileSync(PID_FILE, String(p)); } catch {}
+      }
+    }
+    if (adopted) scheduleWatchdog(cfg, adopted);
+    return;
+  }
+
+  const bin = await findLlamaServer();
+  if (!bin) throw new Error("llama-server.exe not found - install llama.cpp or start the VLM server manually");
+
+  // safety: refuse to start when VRAM is nearly exhausted (this previously
+  // caused an OOM system hang with the 7B model + mmproj on a 16GB GPU)
+  const freeVramMb = await freeVramMB();
+  if (freeVramMb >= 0 && freeVramMb < 4096) {
+    throw new Error(
+      `Not enough free VRAM to start the VLM server (only ${Math.round(freeVramMb / 1024)}GB free of 16GB). Close some applications or reduce vlm.gpu_layers in ~/.computer-use/config.json.`
+    );
+  }
+
+  const modelsDir = path.join(os.homedir(), ".computer-use", "models");
+  const model = cfg.model ?? path.join(modelsDir, "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf");
+  const mmproj = cfg.mmproj ?? path.join(modelsDir, "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf");
+  if (!fs.existsSync(model) || !fs.existsSync(mmproj)) {
+    throw new Error(`VLM model files missing:\n  ${model}\n  ${mmproj}\nDownload them first - see README`);
+  }
+
+  const args = [
+    "-m", model,
+    "--mmproj", mmproj,
+    "--host", "127.0.0.1",
+    "--port", String(port),
+    "-ngl", String(cfg.gpu_layers ?? 99),
+    "-c", String(cfg.ctx_size ?? 8192),
+    "--log-file", path.join(STATE_DIR, "models", "llama-server.log"),
+  ];
+  if (cfg.extra_args) args.push(...cfg.extra_args);
+
+  vlmProc = spawn(bin, args, { windowsHide: true, stdio: "ignore", detached: true });
+  vlmProc.unref();
+  try { fs.writeFileSync(PID_FILE, String(vlmProc.pid)); } catch {}
+  touchActivity();
+
+  // wait for readiness (a server started by a concurrent caller also counts)
+  const deadline = Date.now() + (cfg.start_timeout_ms ?? 180_000);
+  while (Date.now() < deadline) {
+    if (await vlmServerAliveOnce(cfg)) {
+      touchActivity();
+      return;
+    }
+    if (vlmProc.exitCode !== null) {
+      // our spawn died; if nothing else took the port, fail
+      if (!(await vlmServerAliveOnce(cfg))) {
+        throw new Error(`llama-server exited with code ${vlmProc.exitCode} - check ~/.computer-use/models/llama-server.log`);
+      }
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error(`VLM server did not become ready within ${cfg.start_timeout_ms ?? 180_000}ms on port ${port}`);
+}
+
+async function freeVramMB() {
+  return new Promise((resolve) => {
+    execFile(
+      "nvidia-smi",
+      ["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+      { windowsHide: true, timeout: 8000 },
+      (err, stdout) => {
+        if (err) return resolve(-1); // not NVIDIA or nvidia-smi unavailable - skip check
+        const m = stdout.trim().match(/(\d+),\s*(\d+)/);
+        resolve(m ? Number(m[1]) : -1);
+      }
+    );
+  });
+}
+
+async function stopVlmServer(cfg) {
+  const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
+  const port = new URL(baseUrl).port || 8080;
+  let stopped = false;
+  const killPid = (pid) => {
+    try {
+      process.kill(pid, "SIGKILL");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // 1. kill our spawned child if any
+  if (vlmProc && vlmProc.exitCode === null) {
+    try {
+      vlmProc.kill();
+      stopped = true;
+    } catch {}
+    vlmProc = null;
+  }
+  // 2. kill the recorded pid (may be from another cli process)
+  try {
+    const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+    if (pid) {
+      if (killPid(pid)) stopped = true;
+      fs.rmSync(PID_FILE, { force: true });
+    }
+  } catch {}
+  // 3. fall back to whoever listens on the port
+  if (await vlmServerAlive(cfg)) {
+    const pid = await findPidOnPort(port);
+    if (pid) {
+      if (killPid(pid)) stopped = true;
+      fs.rmSync(PID_FILE, { force: true });
+    }
+  }
+  // record stop time so a follow-up start waits for VRAM to be released
+  try { fs.writeFileSync(LASTSTOP_FILE, String(Date.now())); } catch {}
+  return { ok: true, was_running: stopped };
+}
+
+async function vlmServerStatus(cfg) {
+  await cleanupIdleServer(cfg); // status also triggers lazy cleanup
+  const alive = await vlmServerAlive(cfg);
+  let pid = 0;
+  try { pid = Number(fs.readFileSync(PID_FILE, "utf8").trim()) || 0; } catch {}
+  let model = "";
+  if (alive) {
+    try {
+      const r = await fetch(`${cfg.base_url ?? "http://127.0.0.1:8080/v1"}/models`, { signal: AbortSignal.timeout(3000) });
+      const d = await r.json();
+      model = d.models?.[0]?.model ?? d.data?.[0]?.id ?? "";
+    } catch {}
+  }
+  const idleMs = Number(cfg.idle_shutdown_ms ?? 300_000);
+  return {
+    running: alive,
+    pid: alive ? (pid || "unknown") : 0,
+    model: alive ? model : "",
+    idle_shutdown_ms: idleMs > 0 ? idleMs : "off (keep-alive)",
+  };
 }
 
 const ELEMENTS_PROMPT = `You are a computer-use perception model. Analyze the screenshot and list the UI elements relevant for interaction.
@@ -124,6 +395,9 @@ async function vlmPerceive(args) {
   const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
   const model = cfg.model ?? "qwen2.5-vl";
   const mode = args.mode ?? "elements";
+
+  // auto-start the VLM server if it is not running (idle watchdog will stop it later)
+  await ensureVlmServer(cfg);
 
   // 1. screenshot the region to a temp PNG
   const tmp = path.join(os.tmpdir(), `cu-vlm-${Date.now()}.png`);
@@ -167,6 +441,9 @@ async function vlmPerceive(args) {
   }
   const data = await resp.json();
   const text = data.choices?.[0]?.message?.content ?? "";
+
+  // reset the idle-shutdown watchdog after every successful call
+  touchActivity();
 
   const result = { model: data.model ?? model, mode, text };
   if (mode === "elements") {
@@ -501,6 +778,19 @@ export const TOOLS = [
         type: { type: "string", description: "Control type to narrow the match (e.g. Button)" },
         button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button (default: left)" },
         clicks: { type: "integer", description: "1 = single, 2 = double click" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vlm_server",
+    label: "VLM Server",
+    description:
+      "Manage the local VLM server lifecycle: status / start / stop. The server auto-starts when vlm_perceive is called and auto-stops after an idle timeout (config vlm.idle_shutdown_ms, default 60000ms; 0 = keep alive) to free VRAM. Use status to check whether it is running.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["status", "start", "stop"], description: "status (default) | start | stop" },
       },
       additionalProperties: false,
     },

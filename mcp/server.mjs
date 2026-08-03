@@ -8,7 +8,7 @@
 //   -> {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 //   -> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"...","arguments":{...}}}
 import readline from "node:readline";
-import { TOOLS, runTool } from "./core.mjs";
+import { TOOLS, runTool, loadConfig, cleanupIdleServer } from "./core.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
 
@@ -99,3 +99,13 @@ rl.on("close", async () => {
   await busy.catch(() => {});
   process.exit(0);
 });
+
+// MCP server processes are long-lived: poll for an idle VLM server and stop
+// it so VRAM is released even when no further tool calls arrive.
+const cfg = loadConfig().vlm ?? {};
+const idleMs = Number(cfg.idle_shutdown_ms ?? 300_000);
+if (idleMs > 0) {
+  setInterval(() => {
+    cleanupIdleServer(cfg).catch(() => {});
+  }, Math.max(15_000, Math.floor(idleMs / 2)));
+}

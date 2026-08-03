@@ -283,6 +283,18 @@ const TOOL_DEFS = [
       { additionalProperties: false }
     ),
   },
+  {
+    name: "vlm_server",
+    label: "VLM Server",
+    description:
+      "Manage the local VLM server lifecycle: status / start / stop. The server auto-starts when vlm_perceive is called and auto-stops after an idle timeout (config vlm.idle_shutdown_ms, default 60000ms; 0 = keep alive) to free VRAM. Use status to check whether it is running.",
+    parameters: Type.Object(
+      {
+        action: Type.Optional(Type.String({ description: "status (default) | start | stop", enum: ["status", "start", "stop"] })),
+      },
+      { additionalProperties: false }
+    ),
+  },
 ];
 
 export default function (pi: ExtensionAPI) {
