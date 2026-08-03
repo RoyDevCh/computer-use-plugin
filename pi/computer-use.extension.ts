@@ -266,6 +266,23 @@ const TOOL_DEFS = [
       { additionalProperties: false }
     ),
   },
+  {
+    name: "vlm_perceive",
+    label: "VLM Perceive",
+    description:
+      "Visual perception via a local vision-language model (llama.cpp server, OpenAI-compatible). Screenshots a region and asks the VLM to describe it or list UI elements with positions. Use only when get_ui_tree / get_screen_elements fail (games, charts, custom UI). Requires a VLM server running - see README.",
+    parameters: Type.Object(
+      {
+        x: int("Region left (default: full screen)"),
+        y: int("Region top (default: full screen)"),
+        width: int("Region width"),
+        height: int("Region height"),
+        mode: Type.Optional(Type.String({ description: "elements = JSON UI element list with positions (default); describe = free-form description", enum: ["elements", "describe"] })),
+        prompt: Opt(Type.String(), "Custom prompt (overrides mode defaults)"),
+      },
+      { additionalProperties: false }
+    ),
+  },
 ];
 
 export default function (pi: ExtensionAPI) {

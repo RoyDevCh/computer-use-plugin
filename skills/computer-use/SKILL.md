@@ -15,6 +15,7 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
 | `get_ui_element` | 按稳定定位器（path / automation_id / name+type）重新定位元素，返回最新坐标 |
 | `click_element` | **点击首选**：定位 → 刷新坐标 → 点击，一步完成 |
 | `get_screen_elements` | **融合感知**：UIA 树 + OCR 合并（空 name 用 OCR 补全，未覆盖的 OCR 行单独返回） |
+| `vlm_perceive` | **视觉兜底**：本地 VLM（llama.cpp + Qwen2.5-VL GGUF）识别元素/描述画面，用于游戏、Electron、自绘 UI |
 | `ocr_screen` | Windows 内置 OCR：屏幕/区域文字 + 坐标 |
 | `screenshot` | 截屏（默认全虚拟屏，支持区域），返回 PNG 路径，用 read 工具查看 |
 | `screen_info` | 屏幕布局：虚拟屏边界、主屏尺寸、光标位置、前台窗口 |
@@ -31,8 +32,13 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
    - 返回的 `stats`（walked/clickable/named）可判断是否需要缩小范围
 2. **需要读大量文字 → `ocr_screen`**（日志、文档、聊天记录、视频帧）
 3. **标准控件 + 自绘文字混合 → `get_screen_elements`**（UIA 拿不到 Name 时 OCR 自动补全）
-4. **仅当以上都不可用 → `screenshot` + 多模态**（游戏、图表、需要视觉判断的场景）
+4. **Electron / 游戏 / 纯图像界面 → `vlm_perceive`**（本地视觉模型识别元素和坐标，需要先启动 llama-server，见 README）
+   - 传 `hwnd` 只看某个窗口（窗口隐藏/最小化时会提示先 `window_activate`）
+   - `mode: "elements"` 返回结构化元素列表（含屏幕坐标，可直接 `mouse_click`）；`mode: "describe"` 返回文字描述
+5. **仅当以上都不可用 → `screenshot` + 多模态**（需要视觉判断的复杂场景）
    - 先截小区域（width/height）避免全屏大图
+
+> 已知分层效果：Electron 应用（网易云等）UIA 树常常只有几个 Pane、`clickable: 0`，OCR 只能补文字；`vlm_perceive` 能识别出播放/音量等真实按钮。
 
 ## 元素定位（点击的鲁棒方式）
 

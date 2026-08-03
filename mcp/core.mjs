@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import os from "node:os";
+import fs from "node:fs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,7 +57,7 @@ export async function runTool(name, args = {}) {
     });
     if (!loc.found) {
       throw new Error(
-        `Element not found (path=${args.path ?? "-"} automation_id=${args.automation_id ?? "-"} name=${args.name ?? "-"})`
+        `Element not found (path=${args.path ?? "-"} automation_id=${args.automation_id ?? "-"} name=${args.name ?? "-"}). Suggestions: re-run get_ui_tree (UI may have changed), try a different locator (path > automation_id > name+type), or fall back to ocr_screen/screenshot.`
       );
     }
     const [l, t, r, b] = loc.rect;
@@ -70,7 +71,131 @@ export async function runTool(name, args = {}) {
     });
     return { located: loc, clicked: click };
   }
+  if (name === "vlm_perceive") {
+    const a = { ...args };
+    // hwnd -> screenshot the window's rect so the VLM only sees that window
+    if (a.hwnd !== undefined) {
+      const wins = await runAction("window_list", {});
+      const w = (wins.windows ?? []).find((x) => Number(x.hwnd) === Number(a.hwnd));
+      if (!w) throw new Error(`window hwnd=${a.hwnd} not found`);
+      // skip off-screen (minimized-to-tray) windows - the screenshot would be blank
+      const vs = await runAction("screen_info", {});
+      const v = vs.virtual_screen;
+      const wx = w.rect.x, wy = w.rect.y, ww = w.rect.width, wh = w.rect.height;
+      const onScreen = wx < v.x + v.width && wx + ww > v.x && wy < v.y + v.height && wy + wh > v.y;
+      if (!onScreen) {
+        throw new Error(
+          `window hwnd=${a.hwnd} (${w.title}) is off-screen (minimized/hidden, rect ${wx},${wy} ${ww}x${wh}) - activate it with window_activate first, then retry`
+        );
+      }
+      a.x = a.x ?? wx;
+      a.y = a.y ?? wy;
+      a.width = a.width ?? ww;
+      a.height = a.height ?? wh;
+      delete a.hwnd;
+    }
+    return vlmPerceive(a);
+  }
   return runAction(name, args);
+}
+
+// ---------------------------------------------------------------------------
+// VLM perception (local llama.cpp server, OpenAI-compatible API)
+// ---------------------------------------------------------------------------
+const CONFIG_PATH = path.join(os.homedir(), ".computer-use", "config.json");
+
+function loadConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+const ELEMENTS_PROMPT = `You are a computer-use perception model. Analyze the screenshot and list the UI elements relevant for interaction.
+Return STRICT JSON only, no markdown:
+{"elements":[{"name":"...","type":"button|text|input|menu|icon|link|other","x":center_x,"y":center_y,"width":w,"height":h,"description":"short note"}]}
+Rules: coordinates are in pixels of the provided image; only include interactive or visually important elements; max 20 elements; keep names short.`;
+
+const DESCRIBE_PROMPT = "Describe what is visible in this screenshot in 3-5 concise sentences. Mention text, layout, and any notable state (dialogs, errors, loading).";
+
+async function vlmPerceive(args) {
+  const cfg = loadConfig().vlm ?? {};
+  const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
+  const model = cfg.model ?? "qwen2.5-vl";
+  const mode = args.mode ?? "elements";
+
+  // 1. screenshot the region to a temp PNG
+  const tmp = path.join(os.tmpdir(), `cu-vlm-${Date.now()}.png`);
+  const region = {};
+  for (const k of ["x", "y", "width", "height"]) if (args[k] !== undefined) region[k] = args[k];
+  await runAction("screenshot", { ...region, path: tmp });
+
+  const b64 = fs.readFileSync(tmp, "base64");
+  fs.rmSync(tmp, { force: true });
+
+  // 2. build prompt
+  const prompt =
+    args.prompt ??
+    (mode === "describe"
+      ? DESCRIBE_PROMPT
+      : ELEMENTS_PROMPT + `\nImage origin maps to screen pixel (${region.x ?? 0}, ${region.y ?? 0}); coordinates in the image are relative to the image.`);
+
+  // 3. call OpenAI-compatible chat completions
+  const resp = await fetch(`${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } },
+          ],
+        },
+      ],
+      temperature: 0.1,
+      max_tokens: cfg.max_tokens ?? 1500,
+    }),
+    signal: AbortSignal.timeout(cfg.timeout_ms ?? 180_000),
+  });
+  if (!resp.ok) {
+    const body = (await resp.text()).slice(0, 300);
+    throw new Error(`VLM server error ${resp.status}: ${body}`);
+  }
+  const data = await resp.json();
+  const text = data.choices?.[0]?.message?.content ?? "";
+
+  const result = { model: data.model ?? model, mode, text };
+  if (mode === "elements") {
+    try {
+      const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+      const jsonStr = fenced ? fenced[1] : text.match(/\{[\s\S]*\}/)?.[0];
+      if (jsonStr) {
+        const parsed = JSON.parse(jsonStr);
+        const list = parsed.elements ?? parsed;
+        if (Array.isArray(list)) {
+          // translate image-relative coords to screen (physical pixel) coords
+          const ox = region.x ?? 0;
+          const oy = region.y ?? 0;
+          result.elements = list.map((e) => ({
+            name: e.name ?? "",
+            type: e.type ?? "other",
+            x: Math.round((e.x ?? 0) + ox),
+            y: Math.round((e.y ?? 0) + oy),
+            width: Math.round(e.width ?? 0),
+            height: Math.round(e.height ?? 0),
+            description: e.description ?? "",
+          }));
+        }
+      }
+    } catch {
+      // keep raw text if JSON parsing fails
+    }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -322,6 +447,23 @@ export const TOOLS = [
       type: "object",
       properties: {
         hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vlm_perceive",
+    label: "VLM Perceive",
+    description: "Visual perception via a local vision-language model (llama.cpp server, OpenAI-compatible). Screenshots a region and asks the VLM to describe it or list UI elements with positions. Use only when get_ui_tree / get_screen_elements fail (games, charts, custom UI). Requires a VLM server running - see README.",
+    parameters: {
+      type: "object",
+      properties: {
+        x: { type: "integer", description: "Region left (default: full screen)" },
+        y: { type: "integer", description: "Region top (default: full screen)" },
+        width: { type: "integer", description: "Region width" },
+        height: { type: "integer", description: "Region height" },
+        mode: { type: "string", enum: ["elements", "describe"], description: "elements = JSON UI element list with positions (default); describe = free-form description" },
+        prompt: { type: "string", description: "Custom prompt (overrides mode defaults)" },
       },
       additionalProperties: false,
     },

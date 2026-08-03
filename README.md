@@ -90,6 +90,46 @@ node install.mjs        # 安装到 ~/.pi/agent/extensions/
 }
 ```
 
+## 本地 VLM 感知（可选，vlm_perceive）
+
+`vlm_perceive` 通过本地视觉语言模型识别界面元素/描述画面，用于 UIA 和 OCR 都覆盖不了的场景（Electron、游戏、自绘 UI）。
+
+### 模型（llama.cpp + Unsloth GGUF）
+
+```bash
+# 下载 Qwen2.5-VL-7B（Unsloth 量化 + 官方视觉塔），约 6GB
+mkdir -p ~/.computer-use/models
+curl -L -o ~/.computer-use/models/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf \
+  "https://hf-mirror.com/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"
+curl -L -o ~/.computer-use/models/mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf \
+  "https://hf-mirror.com/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf"
+
+# 启动服务器（自动探测 llama-server，Vulkan 后端）
+powershell -File scripts/start-vlm.ps1        # 默认 127.0.0.1:8080
+```
+
+### 配置
+
+```json
+// ~/.computer-use/config.json
+{
+  "vlm": {
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": "C:\\Users\\you\\.computer-use\\models\\Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+    "timeout_ms": 240000
+  }
+}
+```
+
+模型名与 llama-server 返回的 `/v1/models` 一致（通常是 gguf 完整路径）。支持任何 OpenAI 兼容端点（ollama 的 `qwen2.5vl` 也可用）。
+
+### 使用
+
+- `vlm_perceive {hwnd}` — 只看某个窗口（窗口隐藏时会提示先 `window_activate`）
+- `vlm_perceive {mode: "elements"}`（默认）— 返回结构化元素列表（名称/类型/屏幕坐标）
+- `vlm_perceive {mode: "describe"}` — 返回文字描述
+- `vlm_perceive {x, y, width, height, prompt: "..."}` — 自定义区域和提示词
+
 ## 使用示例（Kimi / pi 对话）
 
 - "获取当前窗口的 UI 树，找到保存按钮并点击"（get_ui_tree → mouse_click）
