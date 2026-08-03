@@ -3,7 +3,7 @@
 //   node cli.mjs screen_info
 //   node cli.mjs mouse_click '{"x":100,"y":200}'
 // Prints the JSON result on stdout; exits non-zero on failure.
-import { runAction } from "./core.mjs";
+import { runTool } from "./core.mjs";
 
 const [action, argsJson] = process.argv.slice(2);
 if (!action) {
@@ -21,7 +21,7 @@ if (argsJson) {
   }
 }
 
-runAction(action, args)
+runTool(action, args)
   .then((data) => {
     console.log(JSON.stringify(data));
   })

@@ -36,6 +36,16 @@ using System.Windows.Forms;
 
 public static class ComputerUseNative
 {
+    // Make the process DPI-aware so ALL coordinate APIs (UIA rects, GetWindowRect,
+    // SetCursorPos, screenshots) agree on physical pixels - critical on mixed-DPI
+    // multi-monitor setups where logical vs physical pixels differ (e.g. 150% scaling).
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+    static ComputerUseNative()
+    {
+        try { SetProcessDPIAware(); } catch { }
+    }
+
     // ------------------------------------------------------------ Win32 API
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
@@ -491,6 +501,7 @@ public static class ComputerUseNative
         int maxElements = GetInt(args, "max_elements", 150);
         int maxWalk = GetInt(args, "max_walk", 3000);
         bool withIds = GetBool(args, "include_ids", false);
+        bool summary = GetBool(args, "summary", false);
         string wantHash = GetStr(args, "hash", "");
 
         // filter: comma list of "clickable", "enabled", "named", "visible", or control types (e.g. Button,MenuItem)
@@ -508,6 +519,19 @@ public static class ComputerUseNative
             else filterTypes.Add(ft);
         }
         bool hasFilter = filter.Length > 0;
+
+        // smart default: without an explicit filter, drop decorative nodes
+        // (no name, not clickable, not a container) so trees stay small.
+        var containerTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Window", "Pane", "Group", "Tab", "TabItem", "Tree", "TreeItem", "List", "ListItem",
+            "Menu", "MenuBar", "MenuItem", "ToolBar", "StatusBar", "Document", "Custom",
+            "DataGrid", "ComboBox", "SplitButton", "TreeView", "ListView"
+        };
+        bool smartDefault = !hasFilter && !summary;
+        bool summaryMode = summary;
+
+        int clickedCount = 0, namedCount = 0;
 
         var sig = new StringBuilder();
         var elements = new List<object>();
@@ -551,6 +575,19 @@ public static class ComputerUseNative
                 if (fVisible && offscreen) include = false;
                 if (filterTypes.Count > 0 && !filterTypes.Contains(type)) include = false;
             }
+            else if (smartDefault)
+            {
+                bool isContainer = containerTypes.Contains(type);
+                if (name.Length == 0 && !clickable && !isContainer) include = false;
+            }
+            else if (summaryMode)
+            {
+                // high-level structure only: containers on top levels + all clickable/named leaves
+                bool isContainer = containerTypes.Contains(type);
+                if (depth > 2 && !clickable && !(isContainer && depth <= 3)) include = false;
+            }
+            if (clickable) clickedCount++;
+            if (name.Length > 0) namedCount++;
 
             if (include)
             {
@@ -597,6 +634,7 @@ public static class ComputerUseNative
         res["changed"] = !unchanged;
         res["root_hwnd"] = rootHwnd;
         res["count"] = elements.Count;
+        res["stats"] = new Dictionary<string, object>{{"walked", walked},{"clickable", clickedCount},{"named", namedCount}};
         if (unchanged) res["elements"] = new List<object>();
         else res["elements"] = elements;
         return res;

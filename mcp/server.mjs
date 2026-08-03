@@ -8,7 +8,7 @@
 //   -> {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 //   -> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"...","arguments":{...}}}
 import readline from "node:readline";
-import { TOOLS, runAction } from "./core.mjs";
+import { TOOLS, runTool } from "./core.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
 
@@ -74,7 +74,7 @@ rl.on("line", (line) => {
     }
     enqueue(async () => {
       try {
-        const data = await runAction(name, args ?? {});
+        const data = await runTool(name, args ?? {});
         respond({
           content: [
             { type: "text", text: JSON.stringify(data, null, 2) },

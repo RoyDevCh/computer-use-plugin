@@ -187,7 +187,7 @@ const TOOL_DEFS = [
     name: "get_ui_tree",
     label: "Get UI Tree",
     description:
-      "Get the accessibility tree (UI Automation) of a window as a flat list: id, parent, path (stable index path like 0.2.5.1), name, type, rect [left,top,right,bottom], enabled, clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. Use filter to shrink the result (e.g. filter: 'clickable,named' or 'Button,MenuItem'). Pass the previous call's hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
+      "Get the accessibility tree (UI Automation) of a window as a flat list: id, parent, path (stable index path like 0.2.5.1), name, type, rect [left,top,right,bottom], enabled, clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. By default decorative nodes (no name, not clickable, not a container) are dropped; use filter for strict control, or summary:true for a compact high-level structure. stats shows walked/clickable/named counts. Pass the previous call's hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
     parameters: Type.Object(
       {
         hwnd: int("Window handle (default: foreground window)"),
@@ -196,6 +196,7 @@ const TOOL_DEFS = [
         max_elements: int("Max elements returned (default 150)"),
         max_walk: int("Max nodes walked (default 3000)"),
         filter: Opt(Type.String(), "Comma list: clickable, enabled, named, visible, or control types e.g. 'Button,MenuItem'"),
+        summary: Type.Optional(Type.Boolean({ description: "Compact mode: high-level containers + clickable/named leaves only" })),
         include_ids: Type.Optional(Type.Boolean({ description: "Include automation_id and class name (more verbose)" })),
         hash: Opt(Type.String(), "Hash from a previous call; if unchanged, elements are omitted"),
       },
@@ -243,6 +244,24 @@ const TOOL_DEFS = [
         height: int("Region height"),
         path: Opt(Type.String(), "OCR an existing image file instead of the screen"),
         lang: Opt(Type.String(), "OCR language tag, e.g. zh-Hans (default: user profile languages)"),
+      },
+      { additionalProperties: false }
+    ),
+  },
+  {
+    name: "click_element",
+    label: "Click Element",
+    description:
+      "High-level click: locate a UI element by locator, refresh its coordinates, and click it in one call. Locator priority: path (most robust, from get_ui_tree) > automation_id > name+type. Use this instead of manual get_ui_element + mouse_click sequences.",
+    parameters: Type.Object(
+      {
+        hwnd: int("Window handle (default: foreground window)"),
+        path: Opt(Type.String(), "Stable index path from get_ui_tree, e.g. '0.2.5.1'"),
+        automation_id: Opt(Type.String(), "AutomationId to match"),
+        name: Opt(Type.String(), "Exact element name to match"),
+        type: Opt(Type.String(), "Control type to narrow the match (e.g. Button)"),
+        button: enu("Mouse button (default: left)", ["left", "right", "middle"]),
+        clicks: int("1 = single, 2 = double click"),
       },
       { additionalProperties: false }
     ),

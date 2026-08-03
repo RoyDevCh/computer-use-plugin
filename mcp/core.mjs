@@ -44,6 +44,35 @@ export async function runAction(action, args = {}) {
   return res.data;
 }
 
+// High-level composite tools (implemented in Node by chaining core actions).
+export async function runTool(name, args = {}) {
+  if (name === "click_element") {
+    const loc = await runAction("get_ui_element", {
+      hwnd: args.hwnd,
+      path: args.path,
+      automation_id: args.automation_id,
+      name: args.name,
+      type: args.type,
+    });
+    if (!loc.found) {
+      throw new Error(
+        `Element not found (path=${args.path ?? "-"} automation_id=${args.automation_id ?? "-"} name=${args.name ?? "-"})`
+      );
+    }
+    const [l, t, r, b] = loc.rect;
+    const cx = Math.round((l + r) / 2);
+    const cy = Math.round((t + b) / 2);
+    const click = await runAction("mouse_click", {
+      x: cx,
+      y: cy,
+      button: args.button ?? "left",
+      clicks: args.clicks ?? 1,
+    });
+    return { located: loc, clicked: click };
+  }
+  return runAction(name, args);
+}
+
 // ---------------------------------------------------------------------------
 // Tool schemas (shared by MCP server and pi extension)
 // ---------------------------------------------------------------------------
@@ -250,7 +279,7 @@ export const TOOLS = [
     name: "get_ui_tree",
     label: "Get UI Tree",
     description:
-      "Get the accessibility tree (UI Automation) of a window as a flat list: id, parent, path (stable index path like 0.2.5.1), name, type, rect [left,top,right,bottom], enabled, clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. Use filter to shrink the result (e.g. filter: 'clickable,named' or 'Button,MenuItem'). Pass the previous call's hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
+      "Get the accessibility tree (UI Automation) of a window as a flat list: id, parent, path (stable index path like 0.2.5.1), name, type, rect [left,top,right,bottom], enabled, clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. By default decorative nodes (no name, not clickable, not a container) are dropped; use filter for strict control, or summary:true for a compact high-level structure. stats shows walked/clickable/named counts. Pass the previous call's hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
     parameters: {
       type: "object",
       properties: {
@@ -260,6 +289,7 @@ export const TOOLS = [
         max_elements: { type: "integer", description: "Max elements returned (default 150)" },
         max_walk: { type: "integer", description: "Max nodes walked (default 3000)" },
         filter: { type: "string", description: "Comma list: clickable, enabled, named, visible, or control types e.g. 'Button,MenuItem'" },
+        summary: { type: "boolean", description: "Compact mode: high-level containers + clickable/named leaves only" },
         include_ids: { type: "boolean", description: "Include automation_id and class name (more verbose)" },
         hash: { type: "string", description: "Hash from a previous call; if unchanged, elements are omitted" },
       },
@@ -310,6 +340,25 @@ export const TOOLS = [
         height: { type: "integer", description: "Region height" },
         path: { type: "string", description: "OCR an existing image file instead of the screen" },
         lang: { type: "string", description: "OCR language tag, e.g. zh-Hans (default: user profile languages)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "click_element",
+    label: "Click Element",
+    description:
+      "High-level click: locate a UI element by locator, refresh its coordinates, and click it in one call. Locator priority: path (most robust, from get_ui_tree) > automation_id > name+type. Use this instead of manual get_ui_element + mouse_click sequences.",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        path: { type: "string", description: "Stable index path from get_ui_tree, e.g. '0.2.5.1'" },
+        automation_id: { type: "string", description: "AutomationId to match" },
+        name: { type: "string", description: "Exact element name to match" },
+        type: { type: "string", description: "Control type to narrow the match (e.g. Button)" },
+        button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button (default: left)" },
+        clicks: { type: "integer", description: "1 = single, 2 = double click" },
       },
       additionalProperties: false,
     },
