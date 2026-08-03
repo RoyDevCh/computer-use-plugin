@@ -73,6 +73,8 @@ export async function runTool(name, args = {}) {
   }
   if (name === "vlm_perceive") {
     const a = { ...args };
+    const cfg = resolveVlmConfig(a.profile);
+    delete a.profile;
     // hwnd -> screenshot the window's rect so the VLM only sees that window
     if (a.hwnd !== undefined) {
       const wins = await runAction("window_list", {});
@@ -97,7 +99,7 @@ export async function runTool(name, args = {}) {
     return vlmPerceive(a);
   }
   if (name === "vlm_server") {
-    const cfg = loadConfig().vlm ?? {};
+    const cfg = resolveVlmConfig(args.profile);
     const action = args.action ?? "status";
     if (action === "status") return vlmServerStatus(cfg);
     if (action === "start") {
@@ -115,9 +117,6 @@ export async function runTool(name, args = {}) {
 // ---------------------------------------------------------------------------
 const CONFIG_PATH = path.join(os.homedir(), ".computer-use", "config.json");
 const STATE_DIR = path.join(os.homedir(), ".computer-use");
-const ACTIVITY_FILE = path.join(STATE_DIR, "vlm-activity");
-const PID_FILE = path.join(STATE_DIR, "vlm.pid");
-const LASTSTOP_FILE = path.join(STATE_DIR, "vlm-laststop");
 
 let vlmProc = null; // llama-server child spawned by this process (MCP server mode)
 
@@ -127,6 +126,43 @@ export function loadConfig() {
   } catch {
     return {};
   }
+}
+
+// Resolve the effective VLM config for a profile name.
+// Config shape:
+//   {"vlm": {"default_profile": "qwen", "profiles": {"qwen": {backend, base_url, model, mmproj, ...}, "gemma": {...}}}}
+// Legacy flat shape (vlm.base_url / vlm.model at top level) still works as the "default" profile.
+export function resolveVlmConfig(profileName) {
+  const all = loadConfig().vlm ?? {};
+  const profiles = all.profiles ?? {};
+  const pick = profileName || all.default_profile;
+  let cfg = null;
+  let profile = "default";
+  if (pick && profiles[pick]) {
+    cfg = { ...profiles[pick] };
+    profile = pick;
+  } else if (profiles.default) {
+    cfg = { ...profiles.default };
+  } else {
+    cfg = { ...all };
+    delete cfg.profiles;
+    delete cfg.default_profile;
+  }
+  // global defaults applied to every profile
+  if (cfg.idle_shutdown_ms === undefined) cfg.idle_shutdown_ms = all.idle_shutdown_ms ?? 300_000;
+  cfg.profile = profile;
+  return cfg;
+}
+
+// Per-profile state files so switching backends does not cross-contaminate
+// pid/activity bookkeeping (default keeps legacy filenames).
+function stateFiles(cfg) {
+  const tag = cfg.profile === "default" ? "" : "-" + cfg.profile;
+  return {
+    pid: path.join(STATE_DIR, `vlm${tag}.pid`),
+    activity: path.join(STATE_DIR, `vlm${tag}-activity`),
+    laststop: path.join(STATE_DIR, `vlm${tag}-laststop`),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -150,13 +186,14 @@ async function vlmServerAlive(cfg) {
   return false;
 }
 
-function touchActivity() {
+function touchActivity(cfg) {
+  const { activity } = stateFiles(cfg);
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     const now = new Date();
-    fs.utimesSync(ACTIVITY_FILE, now, now);
+    fs.utimesSync(activity, now, now);
   } catch {
-    try { fs.writeFileSync(ACTIVITY_FILE, String(Date.now())); } catch {}
+    try { fs.writeFileSync(activity, String(Date.now())); } catch {}
   }
 }
 
@@ -171,7 +208,7 @@ export async function cleanupIdleServer(cfg) {
   if (!(await vlmServerAliveOnce(cfg))) return false;
   const last = (() => {
     try {
-      return fs.existsSync(ACTIVITY_FILE) ? fs.statSync(ACTIVITY_FILE).mtimeMs : 0;
+      return fs.existsSync(stateFiles(cfg).activity) ? fs.statSync(stateFiles(cfg).activity).mtimeMs : 0;
     } catch {
       return 0;
     }
@@ -217,7 +254,7 @@ async function findPidOnPort(port) {
   });
 }
 
-async function ensureVlmServer(cfg) {
+export async function ensureVlmServer(cfg) {
   const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
   const port = new URL(baseUrl).port || 8080;
 
@@ -226,28 +263,41 @@ async function ensureVlmServer(cfg) {
 
   // safety: avoid rapid start/stop cycles - the previous stop may still be
   // releasing VRAM (Vulkan driver cleanup), which caused system hangs before
+  const { laststop } = stateFiles(cfg);
   try {
-    const lastStop = Number(fs.readFileSync(LASTSTOP_FILE, "utf8").trim()) || 0;
+    const lastStop = Number(fs.readFileSync(laststop, "utf8").trim()) || 0;
     const wait = lastStop + 10_000 - Date.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   } catch {}
 
+  if (cfg.backend === "ollama") {
+    // external service (ollama serve): just wait until it answers
+    const deadline = Date.now() + (cfg.start_timeout_ms ?? 30_000);
+    while (Date.now() < deadline) {
+      if (await vlmServerAliveOnce(cfg)) {
+        touchActivity(cfg);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    throw new Error(`VLM backend '${cfg.profile}' (ollama) not reachable at ${cfg.base_url}`);
+  }
+
   if (await vlmServerAlive(cfg)) {
-    touchActivity();
-    // adopt an existing server: record its pid so the idle watchdog can
+    touchActivity(cfg);
+    // adopt an existing server: record its pid so idle cleanup can
     // shut it down later (skipped if we cannot determine the pid)
     let adopted = 0;
     try {
-      adopted = Number(fs.readFileSync(PID_FILE, "utf8").trim()) || 0;
+      adopted = Number(fs.readFileSync(stateFiles(cfg).pid, "utf8").trim()) || 0;
     } catch {}
     if (!adopted) {
       const p = await findPidOnPort(port);
       if (p) {
         adopted = p;
-        try { fs.writeFileSync(PID_FILE, String(p)); } catch {}
+        try { fs.writeFileSync(stateFiles(cfg).pid, String(p)); } catch {}
       }
     }
-    if (adopted) scheduleWatchdog(cfg, adopted);
     return;
   }
 
@@ -283,14 +333,14 @@ async function ensureVlmServer(cfg) {
 
   vlmProc = spawn(bin, args, { windowsHide: true, stdio: "ignore", detached: true });
   vlmProc.unref();
-  try { fs.writeFileSync(PID_FILE, String(vlmProc.pid)); } catch {}
-  touchActivity();
+  try { fs.writeFileSync(stateFiles(cfg).pid, String(vlmProc.pid)); } catch {}
+  touchActivity(cfg);
 
   // wait for readiness (a server started by a concurrent caller also counts)
   const deadline = Date.now() + (cfg.start_timeout_ms ?? 180_000);
   while (Date.now() < deadline) {
     if (await vlmServerAliveOnce(cfg)) {
-      touchActivity();
+      touchActivity(cfg);
       return;
     }
     if (vlmProc.exitCode !== null) {
@@ -321,8 +371,13 @@ async function freeVramMB() {
 }
 
 async function stopVlmServer(cfg) {
+  if (cfg.backend === "ollama") {
+    // external service - nothing to stop locally
+    return { ok: true, was_running: false, note: "ollama backend is externally managed" };
+  }
   const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
   const port = new URL(baseUrl).port || 8080;
+  const { pid: pidFile, laststop } = stateFiles(cfg);
   let stopped = false;
   const killPid = (pid) => {
     try {
@@ -342,10 +397,10 @@ async function stopVlmServer(cfg) {
   }
   // 2. kill the recorded pid (may be from another cli process)
   try {
-    const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
     if (pid) {
       if (killPid(pid)) stopped = true;
-      fs.rmSync(PID_FILE, { force: true });
+      fs.rmSync(pidFile, { force: true });
     }
   } catch {}
   // 3. fall back to whoever listens on the port
@@ -353,19 +408,19 @@ async function stopVlmServer(cfg) {
     const pid = await findPidOnPort(port);
     if (pid) {
       if (killPid(pid)) stopped = true;
-      fs.rmSync(PID_FILE, { force: true });
+      fs.rmSync(pidFile, { force: true });
     }
   }
   // record stop time so a follow-up start waits for VRAM to be released
-  try { fs.writeFileSync(LASTSTOP_FILE, String(Date.now())); } catch {}
+  try { fs.writeFileSync(laststop, String(Date.now())); } catch {}
   return { ok: true, was_running: stopped };
 }
 
-async function vlmServerStatus(cfg) {
+export async function vlmServerStatus(cfg) {
   await cleanupIdleServer(cfg); // status also triggers lazy cleanup
   const alive = await vlmServerAlive(cfg);
   let pid = 0;
-  try { pid = Number(fs.readFileSync(PID_FILE, "utf8").trim()) || 0; } catch {}
+  try { pid = Number(fs.readFileSync(stateFiles(cfg).pid, "utf8").trim()) || 0; } catch {}
   let model = "";
   if (alive) {
     try {
@@ -376,6 +431,8 @@ async function vlmServerStatus(cfg) {
   }
   const idleMs = Number(cfg.idle_shutdown_ms ?? 300_000);
   return {
+    profile: cfg.profile,
+    backend: cfg.backend ?? "llamacpp",
     running: alive,
     pid: alive ? (pid || "unknown") : 0,
     model: alive ? model : "",
@@ -391,12 +448,12 @@ Rules: coordinates are in pixels of the provided image; only include interactive
 const DESCRIBE_PROMPT = "Describe what is visible in this screenshot in 3-5 concise sentences. Mention text, layout, and any notable state (dialogs, errors, loading).";
 
 async function vlmPerceive(args) {
-  const cfg = loadConfig().vlm ?? {};
+  const cfg = resolveVlmConfig(args.profile);
   const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
   const model = cfg.model ?? "qwen2.5-vl";
   const mode = args.mode ?? "elements";
 
-  // auto-start the VLM server if it is not running (idle watchdog will stop it later)
+  // auto-start the VLM server if it is not running (idle cleanup will stop it later)
   await ensureVlmServer(cfg);
 
   // 1. screenshot the region to a temp PNG
@@ -442,8 +499,8 @@ async function vlmPerceive(args) {
   const data = await resp.json();
   const text = data.choices?.[0]?.message?.content ?? "";
 
-  // reset the idle-shutdown watchdog after every successful call
-  touchActivity();
+  // reset the idle-shutdown timer after every successful call
+  touchActivity(cfg);
 
   const result = { model: data.model ?? model, mode, text };
   if (mode === "elements") {
@@ -455,17 +512,27 @@ async function vlmPerceive(args) {
         const list = parsed.elements ?? parsed;
         if (Array.isArray(list)) {
           // translate image-relative coords to screen (physical pixel) coords
+          // and emit the SAME element shape as get_ui_tree so the main model
+          // can handle both uniformly: {id, parent, path, name, type, rect:[l,t,r,b], enabled, clickable}
           const ox = region.x ?? 0;
           const oy = region.y ?? 0;
-          result.elements = list.map((e) => ({
-            name: e.name ?? "",
-            type: e.type ?? "other",
-            x: Math.round((e.x ?? 0) + ox),
-            y: Math.round((e.y ?? 0) + oy),
-            width: Math.round(e.width ?? 0),
-            height: Math.round(e.height ?? 0),
-            description: e.description ?? "",
-          }));
+          result.elements = list.map((e, i) => {
+            const x = Math.round((e.x ?? 0) + ox);
+            const y = Math.round((e.y ?? 0) + oy);
+            const w = Math.round(e.width ?? 0);
+            const h = Math.round(e.height ?? 0);
+            return {
+              id: i,
+              parent: -1,
+              path: null,
+              name: e.name ?? "",
+              type: e.type ?? "other",
+              rect: [x, y, x + w, y + h],
+              enabled: true,
+              clickable: null,
+              description: e.description ?? "",
+            };
+          });
         }
       }
     } catch {
@@ -735,6 +802,7 @@ export const TOOLS = [
     parameters: {
       type: "object",
       properties: {
+        profile: { type: "string", description: "VLM backend profile from ~/.computer-use/config.json (default: default_profile)" },
         x: { type: "integer", description: "Region left (default: full screen)" },
         y: { type: "integer", description: "Region top (default: full screen)" },
         width: { type: "integer", description: "Region width" },
@@ -790,6 +858,7 @@ export const TOOLS = [
     parameters: {
       type: "object",
       properties: {
+        profile: { type: "string", description: "VLM backend profile (default: default_profile)" },
         action: { type: "string", enum: ["status", "start", "stop"], description: "status (default) | start | stop" },
       },
       additionalProperties: false,

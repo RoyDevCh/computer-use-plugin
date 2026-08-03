@@ -138,6 +138,56 @@ powershell -File scripts/start-vlm.ps1        # 默认 127.0.0.1:8080
   - 停止后 10 秒内禁止重新启动（等待 Vulkan 驱动释放显存）
   - 连续调用（间隔 < idle）复用 server，无重启开销
 
+### 多后端（profiles）
+
+```json
+// ~/.computer-use/config.json - switch VLM backends freely
+{
+  "vlm": {
+    "default_profile": "qwen25vl",
+    "idle_shutdown_ms": 300000,
+    "profiles": {
+      "qwen25vl": {
+        "backend": "llamacpp",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "model": "C:\\Users\\you\\.computer-use\\models\\Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+        "mmproj": "C:\\Users\\you\\.computer-use\\models\\mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf",
+        "gpu_layers": 99,
+        "timeout_ms": 240000
+      },
+      "ollama-gemma": {
+        "backend": "ollama",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "gemma4:12b",
+        "timeout_ms": 240000
+      }
+    }
+  }
+}
+```
+
+- `backend: "llamacpp"`：插件负责启动/停止 llama-server（自动探测安装路径，Vulkan 推理）
+- `backend: "ollama"`：复用已运行的 ollama serve（外部管理，插件只检查连通性，不启停）
+- 任意 OpenAI 兼容端点均可作为 profile
+- 切换：`vlm_perceive {profile: "ollama-gemma"}` 或 `vlm_server {profile: ...}`；不传用 `default_profile`
+- 每个 profile 有独立的状态文件（pid/activity），互不干扰
+- 旧版扁平配置（`vlm.base_url` / `vlm.model` 顶层）仍兼容，等价于 default profile
+
+### 元素格式统一
+
+`vlm_perceive` 的 elements 模式输出与 `get_ui_tree` **完全同构**，主模型可统一处理：
+
+```json
+{"id": 0, "parent": -1, "path": null, "name": "back_button", "type": "button",
+ "rect": [30, 100, 50, 120], "enabled": true, "clickable": null, "description": "..."}
+```
+
+`rect` 均为物理像素 `[left, top, right, bottom]`。
+
+### 启动速度
+
+冷启动约 **4-5 秒**（llama-server 加载 Q4_K_M 主模型 + mmproj）。mmproj 用 **Q8_0**（853MB，比 f16 省 37% 体积）即可；连续调用（间隔 < idle）复用服务器零开销。
+
 ### 使用
 
 - `vlm_perceive {hwnd}` — 只看某个窗口（窗口隐藏时会提示先 `window_activate`）

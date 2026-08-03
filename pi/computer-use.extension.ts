@@ -270,9 +270,10 @@ const TOOL_DEFS = [
     name: "vlm_perceive",
     label: "VLM Perceive",
     description:
-      "Visual perception via a local vision-language model (llama.cpp server, OpenAI-compatible). Screenshots a region and asks the VLM to describe it or list UI elements with positions. Use only when get_ui_tree / get_screen_elements fail (games, charts, custom UI). Requires a VLM server running - see README.",
+      "Visual perception via a local vision-language model (llama.cpp server, OpenAI-compatible). Screenshots a region and asks the VLM to describe it or list UI elements with positions (elements share the get_ui_tree shape: id/parent/path/name/type/rect/enabled/clickable). Use only when get_ui_tree / get_screen_elements fail (games, charts, custom UI). Requires a VLM server running - see README.",
     parameters: Type.Object(
       {
+        profile: Opt(Type.String(), "VLM backend profile from ~/.computer-use/config.json (default: default_profile)"),
         x: int("Region left (default: full screen)"),
         y: int("Region top (default: full screen)"),
         width: int("Region width"),
@@ -287,9 +288,10 @@ const TOOL_DEFS = [
     name: "vlm_server",
     label: "VLM Server",
     description:
-      "Manage the local VLM server lifecycle: status / start / stop. The server auto-starts when vlm_perceive is called and auto-stops after an idle timeout (config vlm.idle_shutdown_ms, default 60000ms; 0 = keep alive) to free VRAM. Use status to check whether it is running.",
+      "Manage the local VLM server lifecycle: status / start / stop. The server auto-starts when vlm_perceive is called and auto-stops after an idle timeout (config vlm.idle_shutdown_ms, default 300000ms; 0 = keep alive) to free VRAM. Use status to check whether it is running. profile selects which backend to manage.",
     parameters: Type.Object(
       {
+        profile: Opt(Type.String(), "VLM backend profile (default: default_profile)"),
         action: Type.Optional(Type.String({ description: "status (default) | start | stop", enum: ["status", "start", "stop"] })),
       },
       { additionalProperties: false }
