@@ -325,7 +325,7 @@ export async function ensureVlmServer(cfg) {
     return;
   }
 
-  const bin = await findLlamaServer();
+  const bin = cfg.server_path || (await findLlamaServer());
   if (!bin) throw new Error("llama-server.exe not found - install llama.cpp or start the VLM server manually");
 
   // safety: refuse to start when VRAM is nearly exhausted (this previously
