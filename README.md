@@ -188,6 +188,29 @@ powershell -File scripts/start-vlm.ps1        # 默认 127.0.0.1:8080
 
 冷启动约 **4-5 秒**（llama-server 加载 Q4_K_M 主模型 + mmproj）。mmproj 用 **Q8_0**（853MB，比 f16 省 37% 体积）即可；连续调用（间隔 < idle）复用服务器零开销。
 
+### llama.cpp CUDA 加速（推荐，RTX 50 系列）
+
+winget 版 llama.cpp 只带 Vulkan 后端（推理慢 5-6 倍）。下载 CUDA 版可获 2-3 倍加速：
+
+1. 下载 `llama-bXXXX-bin-win-cuda-13.3-x64.zip`（RTX 50 用 13.3；12.4 对 Blackwell 只走 PTX 兼容层）+ 对应 `cudart-...-13.3-x64.zip`，解压到同一目录
+2. 配置 profile 用 `server_path` 指向该目录的 `llama-server.exe`：
+
+```json
+"gemma4-cuda": {
+  "backend": "llamacpp",
+  "server_path": "C:\\path\\to\\llama.cppcuda\\llama-server.exe",
+  "base_url": "http://127.0.0.1:8081/v1",
+  "model": "...gemma-4-12b-it-Q4_K_M.gguf",
+  "mmproj": "...mmproj-F16.gguf",
+  "gpu_layers": 99,
+  "idle_shutdown_ms": 60000
+}
+```
+
+3. 若被 Smart App Control 拦截（WinError 4551）：需在 Windows 安全中心关闭智能应用控制（不可逆）
+
+实测（RTX 5080，CUDA 13.3）：Qwen2.5-VL-7B 生成 116.9 t/s；Gemma4 12B 生成 36 t/s、图片理解 ~12s；冷启动 12B 约 9s；闲置 60s 自动停止、stop 立即释放显存。
+
 ### VRAM 与模型推荐
 
 | 显存 | 推荐模型（profile） | 量化组合 | 约占用 | 说明 |
