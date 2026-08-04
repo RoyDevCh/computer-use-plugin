@@ -73,8 +73,7 @@ export async function runTool(name, args = {}) {
   }
   if (name === "vlm_perceive") {
     const a = { ...args };
-    const cfg = resolveVlmConfig(a.profile);
-    delete a.profile;
+    const cfg = resolveVlmConfig(a.profile); // profile resolved here for hwnd handling; a.profile is passed through to vlmPerceive
     // hwnd -> screenshot the window's rect so the VLM only sees that window
     if (a.hwnd !== undefined) {
       const wins = await runAction("window_list", {});
@@ -225,6 +224,12 @@ export async function cleanupIdleServer(cfg) {
   const idleMs = Number(cfg.idle_shutdown_ms ?? 300_000);
   if (idleMs <= 0) return false; // keep-alive mode
   if (!(await vlmServerAliveOnce(cfg))) return false;
+  // ollama backend: "alive" is ollama itself, not the model; only unload the
+  // model when it is actually loaded - cheap to check via /api/ps
+  if (cfg.backend === "ollama") {
+    const loaded = await ollamaModelLoaded(cfg);
+    if (!loaded) return false;
+  }
   const last = (() => {
     try {
       return fs.existsSync(stateFiles(cfg).activity) ? fs.statSync(stateFiles(cfg).activity).mtimeMs : 0;
@@ -404,10 +409,33 @@ async function freeVramMB() {
   });
 }
 
+async function ollamaModelLoaded(cfg) {
+  try {
+    const base = (cfg.base_url ?? "http://127.0.0.1:11434/v1").replace(/\/v1$/, "");
+    const r = await fetch(`${base}/api/ps`, { signal: AbortSignal.timeout(3000) });
+    if (!r.ok) return false;
+    const d = await r.json();
+    return (d.models ?? []).some((m) => m.name === cfg.model || m.name.startsWith(`${cfg.model}:`));
+  } catch {
+    return false;
+  }
+}
+
 async function stopVlmServer(cfg) {
   if (cfg.backend === "ollama") {
-    // external service - nothing to stop locally
-    return { ok: true, was_running: false, note: "ollama backend is externally managed" };
+    // unload the model from the ollama runtime to free VRAM quickly
+    let stopped = false;
+    if (cfg.model) {
+      try {
+        await new Promise((resolve) => {
+          execFile("ollama", ["stop", cfg.model], { windowsHide: true, timeout: 30_000 }, (err) => {
+            stopped = !err;
+            resolve();
+          });
+        });
+      } catch {}
+    }
+    return { ok: true, was_running: stopped, note: "ollama model unloaded" };
   }
   const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
   const port = new URL(baseUrl).port || 8080;
@@ -456,18 +484,31 @@ export async function vlmServerStatus(cfg) {
   let pid = 0;
   try { pid = Number(fs.readFileSync(stateFiles(cfg).pid, "utf8").trim()) || 0; } catch {}
   let model = "";
+  let running = alive;
   if (alive) {
-    try {
-      const r = await fetch(`${cfg.base_url ?? "http://127.0.0.1:8080/v1"}/models`, { signal: AbortSignal.timeout(3000) });
-      const d = await r.json();
-      model = d.models?.[0]?.model ?? d.data?.[0]?.id ?? "";
-    } catch {}
+    if (cfg.backend === "ollama") {
+      // ollama: report which models are actually loaded in the runtime
+      try {
+        const base = (cfg.base_url ?? "http://127.0.0.1:11434/v1").replace(/\/v1$/, "");
+        const r = await fetch(`${base}/api/ps`, { signal: AbortSignal.timeout(3000) });
+        const d = await r.json();
+        const loaded = (d.models ?? []).map((m) => m.name);
+        model = loaded.join(", ");
+        running = loaded.some((m) => m === cfg.model || m.startsWith(`${cfg.model}:`));
+      } catch {}
+    } else {
+      try {
+        const r = await fetch(`${cfg.base_url ?? "http://127.0.0.1:8080/v1"}/models`, { signal: AbortSignal.timeout(3000) });
+        const d = await r.json();
+        model = d.models?.[0]?.model ?? d.data?.[0]?.id ?? "";
+      } catch {}
+    }
   }
   const idleMs = Number(cfg.idle_shutdown_ms ?? 300_000);
   return {
     profile: cfg.profile,
     backend: cfg.backend ?? "llamacpp",
-    running: alive,
+    running,
     pid: alive ? (pid || "unknown") : 0,
     model: alive ? model : "",
     idle_shutdown_ms: idleMs > 0 ? idleMs : "off (keep-alive)",
@@ -490,14 +531,42 @@ async function vlmPerceive(args) {
   // auto-start the VLM server if it is not running (idle cleanup will stop it later)
   await ensureVlmServer(cfg);
 
-  // 1. screenshot the region to a temp PNG
-  const tmp = path.join(os.tmpdir(), `cu-vlm-${Date.now()}.png`);
+  // 1. screenshot the region to a temp PNG (or use a provided image file)
+  let tmp = null;
+  let imagePath = args.path;
   const region = {};
   for (const k of ["x", "y", "width", "height"]) if (args[k] !== undefined) region[k] = args[k];
-  await runAction("screenshot", { ...region, path: tmp });
+  if (!imagePath) {
+    tmp = path.join(os.tmpdir(), `cu-vlm-${Date.now()}.png`);
+    await runAction("screenshot", { ...region, path: tmp });
+    imagePath = tmp;
+  } else if (!fs.existsSync(imagePath)) {
+    throw new Error(`image file not found: ${imagePath}`);
+  }
 
-  const b64 = fs.readFileSync(tmp, "base64");
-  fs.rmSync(tmp, { force: true });
+  // downscale large image files so the VLM stays fast (ollama/llama.cpp rescale,
+  // but a 12MP photo makes prompt encoding slow and blows up base64 transfer)
+  if (args.path && fs.statSync(imagePath).size > 1_500_000) {
+    try {
+      const scaled = path.join(os.tmpdir(), `cu-vlm-scaled-${Date.now()}.jpg`);
+      await new Promise((resolve, reject) => {
+        execFile(
+          "ffmpeg",
+          ["-y", "-i", imagePath, "-vf", "scale='min(1280,iw)':'-2'", scaled],
+          { windowsHide: true, timeout: 60_000 },
+          (err) => (err ? reject(err) : resolve())
+        );
+      });
+      if (tmp) fs.rmSync(tmp, { force: true });
+      tmp = scaled;
+      imagePath = scaled;
+    } catch {
+      // keep the original if ffmpeg is unavailable or fails
+    }
+  }
+
+  const b64 = fs.readFileSync(imagePath, "base64");
+  if (tmp) fs.rmSync(tmp, { force: true });
 
   // 2. build prompt
   const prompt =
@@ -837,6 +906,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         profile: { type: "string", description: "VLM backend profile from ~/.computer-use/config.json (default: default_profile)" },
+        path: { type: "string", description: "Analyze an existing image file instead of the screen (large files are auto-downscaled)" },
         x: { type: "integer", description: "Region left (default: full screen)" },
         y: { type: "integer", description: "Region top (default: full screen)" },
         width: { type: "integer", description: "Region width" },

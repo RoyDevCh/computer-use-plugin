@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 const execFileP = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 const PI_EXT_DIR = path.join(os.homedir(), ".pi", "agent", "extensions");
-const PI_EXT_FILE = path.join(PI_EXT_DIR, "computer-use.ts");
+const PI_EXT_FILE = path.join(PI_EXT_DIR, "computer-use.ts"); // (kept for reference)
 
 const log = (msg) => console.log(msg);
 const warn = (msg) => console.log(`  ! ${msg}`);
@@ -24,7 +24,7 @@ const warn = (msg) => console.log(`  ! ${msg}`);
 async function main() {
   log("=== computer-use plugin installer ===\n");
 
-  // 1. pi extension ---------------------------------------------------------
+  // 1. pi extensions ---------------------------------------------------------
   log("[1/3] Installing pi extension...");
   const template = fs.readFileSync(path.join(ROOT, "pi", "computer-use.extension.ts"), "utf8");
   const code = template.replaceAll("__PLUGIN_DIR_JSON__", JSON.stringify(ROOT));
