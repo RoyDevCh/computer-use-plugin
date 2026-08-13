@@ -25,10 +25,14 @@
 **定位器优先级**：`path` > `automation_id` > `name+type`（点击用 `click_element`）。
 **坐标说明**：进程已声明 DPI-aware，所有坐标（rect、鼠标、截图区域）统一为**物理像素**，混合 DPI 多显示器下不会偏移。
 
+<<<<<<< HEAD
 ### 操作
 - `mouse_move` / `mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` — 完整鼠标控制
 - `key_type` — Unicode 安全键入（中文、emoji 均可）
 - `key_press` — 组合键（`ctrl+c`、`alt+tab`…）
+=======
+### 操作\n- `mouse_move` / `mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` — 完整鼠标控制\n- `key_type` — 文本键入（中文、emoji、换行均支持，见下方说明）\n- `key_press` — 组合键（`ctrl+c`、`alt+tab`…）\n\n#### key_type 说明（v1.0.1）\n\n`key_type` 默认（`method: auto`）自动选择输入方式：\n\n- **剪贴板粘贴**（含 CJK / emoji / 换行 / 超过 40 字符的文本）：原子写入 + Ctrl+V，天然免疫中文输入法（IME）干扰，换行 `\n` 原样保留。粘贴后自动恢复原剪贴板内容。\n- **逐字符 Unicode 事件**（短纯 ASCII 文本）：`KEYEVENTF_UNICODE` SendInput，`\n` 映射为 VK_RETURN（0x0A 单独发送会被大多数编辑器忽略），SendInput 失败自动重试。\n\n> 为什么不用纯 Unicode 事件？在中文键盘布局（IME 激活）下，快速连续发送的 Unicode 事件会被输入法吞字或重复（实测 "abc12345" 整段丢失、"mixed line" 变 "iiiiine"）；换行 0x0A 也被记事本等应用忽略。剪贴板粘贴则完全不受 IME 影响。\n> 显式指定：`key_type {text, method: "clipboard"}` 或 `method: "unicode"`。
+>>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
 - `clipboard_read` / `clipboard_write` — 剪贴板读写
 - `window_list` / `window_activate` — 窗口枚举与激活
 

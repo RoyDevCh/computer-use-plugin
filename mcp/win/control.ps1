@@ -64,6 +64,11 @@ public static class ComputerUseNative
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+<<<<<<< HEAD
+=======
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+>>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     public delegate bool EnumProc(IntPtr h, IntPtr l);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -309,15 +314,39 @@ public static class ComputerUseNative
         int amount = GetInt(args, "amount", int.MinValue);
         if (amount != int.MinValue) dy = amount / 120;
         int times = Math.Max(1, GetInt(args, "times", 1));
+<<<<<<< HEAD
+=======
+        // Report where the wheel events will be routed (window under the cursor
+        // and the current foreground window) so callers can verify targeting:
+        // SendInput wheel events scroll the window under the cursor.
+        POINT cp; GetCursorPos(out cp);
+        IntPtr under = WindowFromPoint(new POINT2 { X = cp.X, Y = cp.Y });
+        IntPtr fg = GetForegroundWindow();
+>>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
         for (int i = 0; i < times; i++)
         {
             if (dy != 0) MouseEvent(MOUSEEVENTF_WHEEL, 0, 0, (uint)(dy * 120));
             if (dx != 0) MouseEvent(MOUSEEVENTF_HWHEEL, 0, 0, (uint)(dx * 120));
             Sleep(GetInt(args, "interval_ms", 30));
         }
+<<<<<<< HEAD
         return new Dictionary<string, object>{{"ok", true},{"dx", dx},{"dy", dy},{"times", times}};
     }
 
+=======
+        var res = new Dictionary<string, object>{{"ok", true},{"dx", dx},{"dy", dy},{"times", times}};
+        res["cursor"] = new Dictionary<string, object>{{"x", cp.X},{"y", cp.Y}};
+        res["window_under_cursor"] = under == IntPtr.Zero ? 0 : under.ToInt64();
+        res["foreground"] = fg == IntPtr.Zero ? 0 : fg.ToInt64();
+        return res;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT2 { public int X; public int Y; }
+
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT2 p);
+
+>>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     static Dictionary<string, object> MouseDrag(IDictionary<string, object> args)
     {
         int x1 = GetInt(args, "from_x", 0), y1 = GetInt(args, "from_y", 0);
@@ -342,6 +371,7 @@ public static class ComputerUseNative
     static Dictionary<string, object> KeyType(IDictionary<string, object> args)
     {
         string text = GetStr(args, "text", "");
+<<<<<<< HEAD
         int interval = GetInt(args, "interval_ms", 5);
         foreach (char c in text)
         {
@@ -350,6 +380,67 @@ public static class ComputerUseNative
             if (interval > 0) Sleep(interval);
         }
         return new Dictionary<string, object>{{"ok", true},{"chars", text.Length}};
+=======
+        string method = GetStr(args, "method", "auto"); // auto | clipboard | unicode
+        // Clipboard paste path: atomic, IME-proof, preserves newlines. Preferred
+        // for text with CJK/emoji/newlines or longer runs - per-char KEYEVENTF_UNICODE
+        // SendInput events get mangled under an active Chinese IME (dropped or
+        // duplicated characters) and 0x0A is ignored by most editors.
+        bool wantsClipboard = method == "clipboard" || (method == "auto" && (text.Length > 40 || text.IndexOfAny(new char[] { '\n', '\r' }) >= 0 || HasNonAscii(text)));
+        if (wantsClipboard)
+        {
+            string saved = "";
+            try { saved = Clipboard.GetText(); } catch { }
+            bool pasted = false;
+            try
+            {
+                Clipboard.SetText(text ?? "");
+                Sleep(40);
+                KeyEvent(0x11, false); KeyEvent(0x56, false); // ctrl+v
+                Sleep(30);
+                KeyEvent(0x56, true); KeyEvent(0x11, true);
+                Sleep(120);
+                pasted = true;
+            }
+            catch { }
+            try { if (!string.IsNullOrEmpty(saved)) Clipboard.SetText(saved); } catch { }
+            if (pasted) return new Dictionary<string, object>{{"ok", true},{"chars", text.Length},{"method", "clipboard"}};
+            // clipboard unavailable - fall through to the unicode path below
+        }
+        // Per-character Unicode path (short ASCII-only text): map newlines to
+        // VK_RETURN (0x0A alone is ignored by editors), retry dropped events.
+        int interval = GetInt(args, "interval_ms", 10);
+        foreach (char c in text)
+        {
+            if (c == '\n') { KeyEvent(0x0D, false); KeyEvent(0x0D, true); if (interval > 0) Sleep(interval); continue; }
+            if (c == '\r') continue;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                uint sent = SendInput(2, new INPUT[] { UniInput(c, false), UniInput(c, true) }, Marshal.SizeOf(typeof(INPUT)));
+                if (sent == 2) break;
+                Sleep(15);
+            }
+            if (interval > 0) Sleep(interval);
+        }
+        return new Dictionary<string, object>{{"ok", true},{"chars", text.Length},{"method", "unicode"}};
+    }
+
+    static INPUT UniInput(char c, bool up)
+    {
+        INPUT i = new INPUT();
+        i.type = INPUT_KEYBOARD;
+        i.U.ki.wVk = 0;
+        i.U.ki.wScan = (ushort)c;
+        i.U.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | KEYEVENTF_UNICODE;
+        i.U.ki.time = 0; i.U.ki.dwExtraInfo = IntPtr.Zero;
+        return i;
+    }
+
+    static bool HasNonAscii(string s)
+    {
+        foreach (char c in s) if (c > 127) return true;
+        return false;
+>>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     }
 
     static Dictionary<string, object> KeyPress(IDictionary<string, object> args)
@@ -440,9 +531,32 @@ public static class ComputerUseNative
         }
         if (target == IntPtr.Zero) return new Dictionary<string, object>{{"ok", false},{"error", "window not found"}};
         ShowWindow(target, SW_RESTORE);
+<<<<<<< HEAD
         SetForegroundWindow(target);
         Sleep(GetInt(args, "delay_ms", 120));
         return new Dictionary<string, object>{{"ok", true},{"hwnd", target.ToInt64()},{"title", GetWindowTitle(target)}};
+=======
+        // SetForegroundWindow is subject to the Windows foreground lock: a process
+        // that does not own the foreground may be denied. Retry with the
+        // AttachThreadInput trick and VERIFY the result, since callers rely on
+        // the window actually receiving keyboard input afterwards.
+        bool becameForeground = false;
+        for (int attempt = 0; attempt < 4 && !becameForeground; attempt++)
+        {
+            uint fgThread = 0, myThread = GetCurrentThreadId();
+            IntPtr fg = GetForegroundWindow();
+            if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgThread);
+            bool attached = false;
+            if (fgThread != 0 && fgThread != myThread) attached = AttachThreadInput(myThread, fgThread, true);
+            bool okFg = SetForegroundWindow(target);
+            if (attached) AttachThreadInput(myThread, fgThread, false);
+            Sleep(GetInt(args, "retry_ms", 60));
+            becameForeground = GetForegroundWindow() == target;
+            if (becameForeground || okFg) { if (!becameForeground) { Sleep(80); becameForeground = GetForegroundWindow() == target; } }
+        }
+        Sleep(GetInt(args, "delay_ms", 120));
+        return new Dictionary<string, object>{{"ok", true},{"hwnd", target.ToInt64()},{"title", GetWindowTitle(target)},{"foreground", becameForeground}};
+>>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     }
 
     // ------------------------------------------------- UI Automation tree
