@@ -28,7 +28,7 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-function makeCtx({ policy = "ask", outcome = "allowed-once" } = {}) {
+function makeCtx({ policy = "ask", outcome = "allowed-once", approvalDelay = 0 } = {}) {
   const state = { listeners: [], asked: [], policy, outcome };
   const ctx = {
     on(event, listener) {
@@ -39,6 +39,7 @@ function makeCtx({ policy = "ask", outcome = "allowed-once" } = {}) {
       effectivePolicy: () => state.policy,
       async request(req) {
         state.asked.push(req);
+        if (approvalDelay > 0) await new Promise((resolve) => setTimeout(resolve, approvalDelay));
         return state.outcome;
       },
     },
@@ -100,6 +101,19 @@ await test("first mutating call asks once, repeats reuse the grant", async () =>
   const second = await dispatch(state, makeExec("mcp__computer-use__key_type", { text: "x" }));
   assert(second.kind === "allow", "second call should proceed");
   assert(state.asked.length === 1, "grant should be cached per session+app");
+});
+
+await test("concurrent mutating calls share one pending approval", async () => {
+  const { ctx, state } = makeCtx({ approvalDelay: 150 });
+  apply(ctx, { mode: "per-app" });
+
+  const decisions = await Promise.all([
+    dispatch(state, makeExec("mcp__computer-use__mouse_click", {})),
+    dispatch(state, makeExec("mcp__computer-use__key_type", { text: "x" })),
+  ]);
+
+  assert(decisions.every((decision) => decision.kind === "allow"), "both approved calls should proceed");
+  assert(state.asked.length === 1, "concurrent calls should create one approval request");
 });
 
 await test("a rejected prompt denies the call", async () => {
