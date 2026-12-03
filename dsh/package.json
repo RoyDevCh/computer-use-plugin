@@ -1,0 +1,28 @@
+{
+  "name": "@roydevch/dsh-computer-use",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Windows Computer Use for DeepSeek Harness: bridges the local computer-use MCP server into every Agent's tool list and gates mutating calls behind per-application approval.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./skill": "./skill.js"
+  },
+  "files": [
+    "index.js",
+    "skill.js",
+    "skills",
+    "resolve-app.ps1",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

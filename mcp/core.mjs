@@ -37,17 +37,178 @@ export function spawnControl(args) {
 }
 
 export async function runAction(action, args = {}) {
-  const { stdout } = await spawnControl({ action, args });
-  const line = stdout.split("\n").map((s) => s.trim()).find((s) => s.startsWith("{"));
-  if (!line) throw new Error(`No JSON output from control.ps1 (action=${action})`);
-  const res = JSON.parse(line);
-  if (!res.ok) throw new Error(res.error || `Action ${action} failed`);
+  const res = await controlRequest(action, args);
+  if (!res.ok) {
+    const error = new Error(res.error || `Action ${action} failed`);
+    if (res.code) error.code = res.code;
+    throw error;
+  }
   return res.data;
 }
 
+// ---------------------------------------------------------------------------
+// Persistent driver
+//
+// control.ps1 is a line-protocol daemon: it compiles ~1000 lines of C# through
+// Add-Type once and then answers one JSON request per line. Spawning it per
+// call pays that compilation every time (~800 ms measured), which is why an
+// observe/act loop felt slow. Keep ONE process, stream requests through it, and
+// reap it after `daemonIdleMs` so an idle harness does not hold a PowerShell.
+// Requests and responses are FIFO: the driver reads and answers strictly in
+// order, so no request id is needed even for concurrent callers.
+// ---------------------------------------------------------------------------
+const daemonIdleMs = Number(process.env.COMPUTER_USE_DAEMON_IDLE_MS ?? 300_000);
+const actionTimeoutMs = Number(process.env.COMPUTER_USE_ACTION_TIMEOUT_MS ?? 120_000);
+
+let daemon = null;
+
+function spawnDaemon() {
+  const child = spawn(
+    "powershell",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", CONTROL_SCRIPT],
+    { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const state = { child, buffer: "", stderr: "", pending: [], dead: false, idleTimer: null };
+
+  // Do not let the driver keep the host process alive: an MCP server, a CLI run
+  // or a test suite must be able to exit on its own, and the `exit` hook below
+  // then tears the driver down. The pipes have to be unref'd with it.
+  child.unref();
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    if (stream && typeof stream.unref === "function") stream.unref();
+  }
+
+  const die = (message, unavailable = false) => {
+    if (state.dead) return;
+    state.dead = true;
+    if (state.idleTimer) clearTimeout(state.idleTimer);
+    if (daemon === state) daemon = null;
+    const error = new Error(`${message}${state.stderr.trim() ? `: ${state.stderr.trim()}` : ""}`);
+    if (unavailable) error.driverUnavailable = true;
+    for (const pending of state.pending.splice(0)) pending.fail(error);
+  };
+
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    state.buffer += chunk;
+    let newline = state.buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = state.buffer.slice(0, newline).trim();
+      state.buffer = state.buffer.slice(newline + 1);
+      newline = state.buffer.indexOf("\n");
+      // Ignore anything that is not a response line (PowerShell banners, warnings).
+      if (!line.startsWith("{")) continue;
+      const pending = state.pending.shift();
+      if (pending) pending.settle(line);
+    }
+  });
+  child.stderr.on("data", (chunk) => {
+    state.stderr = (state.stderr + String(chunk)).slice(-4000);
+  });
+  child.on("close", (code) => die(`computer-use driver exited (code ${code})`));
+  child.on("error", (error) => die(`computer-use driver failed to start: ${error.message}`, true));
+
+  return state;
+}
+
+function ensureDaemon() {
+  if (daemon && !daemon.dead) return daemon;
+  daemon = spawnDaemon();
+  return daemon;
+}
+
+function stopDaemon(state) {
+  if (!state || state.dead) return;
+  state.dead = true;
+  if (state.idleTimer) clearTimeout(state.idleTimer);
+  if (daemon === state) daemon = null;
+  try { state.child.stdin.end(); } catch {}
+  try { state.child.kill(); } catch {}
+}
+
+function send(state, action, args) {
+  return new Promise((resolve, reject) => {
+    const pending = {
+      timer: setTimeout(() => {
+        // A driver that stopped answering cannot be reused: its next response
+        // would settle the wrong request, so drop the process instead.
+        stopDaemon(state);
+        reject(new Error(`computer-use action "${action}" timed out after ${actionTimeoutMs} ms`));
+      }, actionTimeoutMs),
+      settle(line) {
+        clearTimeout(pending.timer);
+        try {
+          resolve(JSON.parse(line));
+        } catch (error) {
+          reject(new Error(`computer-use driver returned invalid JSON: ${line.slice(0, 200)}`));
+        }
+      },
+      fail(error) {
+        clearTimeout(pending.timer);
+        reject(error);
+      },
+    };
+    state.pending.push(pending);
+    try {
+      state.child.stdin.write(`${JSON.stringify({ action, args })}\n`);
+    } catch (error) {
+      state.pending.pop();
+      clearTimeout(pending.timer);
+      reject(error);
+    }
+  });
+}
+
+async function controlRequest(action, args) {
+  let state;
+  try {
+    state = ensureDaemon();
+  } catch (error) {
+    return coldRequest(action, args);
+  }
+  let res;
+  try {
+    res = await send(state, action, args);
+  } catch (error) {
+    // Only a driver that could not start falls back to a cold call; a timeout
+    // is a real failure and must not be retried silently.
+    if (error.driverUnavailable) return coldRequest(action, args);
+    throw error;
+  }
+  if (!state.dead) {
+    if (state.idleTimer) clearTimeout(state.idleTimer);
+    state.idleTimer = setTimeout(() => stopDaemon(state), daemonIdleMs);
+    if (typeof state.idleTimer.unref === "function") state.idleTimer.unref();
+  }
+  return res;
+}
+
+// Cold one-shot path: one process per call, used only when the daemon cannot run.
+async function coldRequest(action, args) {
+  const { stdout } = await spawnControl({ action, args });
+  const line = stdout.split("\n").map((s) => s.trim()).find((s) => s.startsWith("{"));
+  if (!line) throw new Error(`No JSON output from control.ps1 (action=${action})`);
+  return JSON.parse(line);
+}
+
+process.on("exit", () => {
+  if (daemon) {
+    try { daemon.child.kill(); } catch {}
+  }
+});
+
 // High-level composite tools (implemented in Node by chaining core actions).
+// Mouse tools accept an optional hwnd: bring that window to the foreground
+// before acting, so the action lands on the intended window even when another
+// window is stacked on top (the classic "click hit the wrong window" trap).
+const MOUSE_TOOLS_WITH_HWND = new Set(["mouse_click", "mouse_down", "mouse_up", "mouse_scroll", "mouse_drag"]);
+
 export async function runTool(name, args = {}) {
   if (name === "click_element") {
+    if (args.hwnd !== undefined) {
+      await runAction("window_activate", { hwnd: args.hwnd });
+    }
     const loc = await runAction("get_ui_element", {
       hwnd: args.hwnd,
       path: args.path,
@@ -70,6 +231,45 @@ export async function runTool(name, args = {}) {
       clicks: args.clicks ?? 1,
     });
     return { located: loc, clicked: click };
+  }
+  if (name === "screenshot" && args.hwnd !== undefined) {
+    const rest = { ...args };
+    delete rest.hwnd;
+    return runAction("screenshot_window", { hwnd: args.hwnd, ...rest });
+  }
+  if (name === "paste") {
+    // paste handles hwnd itself (verified activation inside the driver).
+    return runAction("paste", args);
+  }
+  // One observation call: window identity + accessibility tree, optionally the
+  // window image. Mirrors ChatGPT CUA's get_window_state, so one decision step
+  // does not need three round trips.
+  if (name === "window_state") {
+    const hwnd = args.hwnd === undefined ? undefined : Number(args.hwnd);
+    let title;
+    if (hwnd !== undefined) {
+      const wins = await runAction("window_list", {});
+      const found = (wins.windows ?? []).find((w) => Number(w.hwnd) === hwnd);
+      if (!found) throw new Error(`window hwnd=${hwnd} not found; call window_list for current windows`);
+      title = found.title;
+    } else {
+      const info = await runAction("screen_info", {});
+      title = info.foreground_window?.title;
+    }
+    const tree = await runAction("get_ui_tree", {
+      hwnd,
+      scope: args.scope,
+      summary: args.summary ?? false,
+      filter: args.filter,
+      max_elements: args.max_elements ?? 120,
+      max_depth: args.max_depth,
+      hash: args.hash,
+    });
+    const result = { window: { hwnd: tree.root_hwnd ?? hwnd, title }, ui_tree: tree };
+    if (args.screenshot) {
+      result.screenshot = await runAction("screenshot_window", { hwnd: tree.root_hwnd ?? hwnd });
+    }
+    return result;
   }
   if (name === "vlm_perceive") {
     const a = { ...args };
@@ -126,6 +326,12 @@ export async function runTool(name, args = {}) {
     }
     if (action === "stop") return stopVlmServer(cfg);
     throw new Error(`Unknown vlm_server action: ${action} (use status|start|stop)`);
+  }
+  if (MOUSE_TOOLS_WITH_HWND.has(name) && args.hwnd !== undefined) {
+    await runAction("window_activate", { hwnd: args.hwnd });
+    const rest = { ...args };
+    delete rest.hwnd;
+    return runAction(name, rest);
   }
   return runAction(name, args);
 }
@@ -662,10 +868,11 @@ export const TOOLS = [
     name: "screenshot",
     label: "Screenshot",
     description:
-      "Capture the screen (default: full virtual screen across all monitors) and save a PNG. Optionally crop a region with x/y/width/height. Returns the absolute PNG path and dimensions - read the file to see the image.",
+      "Capture the screen (default: full virtual screen across all monitors) and save a PNG. Optionally crop a region with x/y/width/height. Pass hwnd to capture ONE window instead: it uses PrintWindow(PW_RENDERFULLCONTENT) first, so a window hidden behind another window still renders; the result reports method (printwindow|screen|none) and blank so you can tell which path was taken. Returns the absolute PNG path and dimensions - read the file to see the image.",
     parameters: {
       type: "object",
       properties: {
+        hwnd: { type: "integer", description: "Capture this window instead of the screen (occluded windows included)" },
         x: { type: "integer", description: "Crop region left (default: virtual screen left)" },
         y: { type: "integer", description: "Crop region top (default: virtual screen top)" },
         width: { type: "integer", description: "Crop region width" },
@@ -678,14 +885,15 @@ export const TOOLS = [
   {
     name: "mouse_move",
     label: "Mouse Move",
-    description: "Move the mouse cursor to absolute (x, y) or relative (dx, dy) coordinates.",
+    description: "Move the mouse cursor to absolute (x, y) or relative (dx, dy) coordinates. With relative:true the move is emitted as SendInput relative deltas (raw input) - required for pointer-locked apps/games where SetCursorPos does not rotate the camera.",
     parameters: {
       type: "object",
       properties: {
         ...posXY,
-        dx: { type: "integer", description: "Relative X offset (used when x is absent)" },
-        dy: { type: "integer", description: "Relative Y offset (used when y is absent)" },
-        duration_ms: { type: "integer", description: "Pause after moving (ms)" },
+        dx: { type: "integer", description: "Relative X offset (used when x is absent; with relative:true this is the raw delta)" },
+        dy: { type: "integer", description: "Relative Y offset (used when y is absent; with relative:true this is the raw delta)" },
+        relative: { type: "boolean", description: "Emit SendInput relative-move deltas (dx/dy), spread over duration_ms - feeds raw input so pointer-locked games receive look deltas" },
+        duration_ms: { type: "integer", description: "Move duration in ms for relative mode (default 120); absolute mode: pause after moving" },
       },
       additionalProperties: false,
     },
@@ -699,6 +907,9 @@ export const TOOLS = [
       properties: {
         ...posXY,
         button: { type: "string", enum: ["left", "right", "middle"], description: "Button (default: left)" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
         clicks: { type: "integer", description: "1 = single, 2 = double click" },
       },
       additionalProperties: false,
@@ -740,6 +951,7 @@ export const TOOLS = [
         dx: { type: "integer", description: "Horizontal scroll ticks" },
         dy: { type: "integer", description: "Vertical scroll ticks" },
         times: { type: "integer", description: "Repeat count" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
       },
       additionalProperties: false,
     },
@@ -756,6 +968,7 @@ export const TOOLS = [
         to_x: { type: "integer", description: "End X" },
         to_y: { type: "integer", description: "End Y" },
         duration_ms: { type: "integer", description: "Drag duration (default 300)" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the drag" },
       },
       required: ["from_x", "from_y", "to_x", "to_y"],
       additionalProperties: false,
@@ -764,12 +977,13 @@ export const TOOLS = [
   {
     name: "key_type",
     label: "Key Type",
-    description: "Type text as if from the keyboard (Unicode-safe: Chinese, emoji etc. work). The active window receives the input.",
+    description: "Type text as if from the keyboard (Unicode-safe: Chinese, emoji etc. work). Input goes to the foreground window: pass hwnd to name the intended window, and the call fails instead of typing into another window when it cannot be focused.",
     parameters: {
       type: "object",
       properties: {
         text: { type: "string", description: "Text to type" },
         interval_ms: { type: "integer", description: "Delay between keystrokes (default 5)" },
+        hwnd: { type: "integer", description: "Window that must be focused before typing (recommended)" },
       },
       required: ["text"],
       additionalProperties: false,
@@ -779,12 +993,13 @@ export const TOOLS = [
     name: "key_press",
     label: "Key Press",
     description:
-      "Press a key or key combination, e.g. keys: ['ctrl','c'] for copy, ['alt','tab'] to switch windows. Known names: ctrl, shift, alt, win, enter, tab, esc, backspace, space, up/down/left/right, home, end, pageup, pagedown, delete, insert, f1-f12, or single characters a-z / 0-9.",
+      "Press a key or key combination, e.g. keys: ['ctrl','c'] for copy, ['alt','tab'] to switch windows. Known names: ctrl, shift, alt, win, enter, tab, esc, backspace, space, up/down/left/right, home, end, pageup, pagedown, delete, insert, f1-f12, or single characters a-z / 0-9. Pass hwnd to require a specific window to be focused first.",
     parameters: {
       type: "object",
       properties: {
         keys: { type: "array", items: { type: "string" }, description: "Keys pressed together" },
         key: { type: "string", description: "Single key (alternative to keys)" },
+        hwnd: { type: "integer", description: "Window that must be focused before pressing (recommended)" },
       },
       additionalProperties: false,
     },
@@ -951,6 +1166,103 @@ export const TOOLS = [
         button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button (default: left)" },
         clicks: { type: "integer", description: "1 = single, 2 = double click" },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "window_state",
+    label: "Window State",
+    description:
+      "One-shot observation of a window: identity (hwnd, title) plus its accessibility tree, and optionally a window screenshot that also works when the window is occluded. Prefer this over separate window_list + get_ui_tree + screenshot calls when you are about to act on one window.",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Target window (default: foreground window)" },
+        summary: { type: "boolean", description: "Compact tree: high-level containers + clickable/named leaves only" },
+        filter: { type: "string", description: "Comma list: clickable, enabled, named, visible, or control types" },
+        max_elements: { type: "integer", description: "Element cap (default 120)" },
+        max_depth: { type: "integer", description: "Depth cap (default 6)" },
+        screenshot: { type: "boolean", description: "Also capture the window image (PrintWindow, occluded-safe)" },
+        hash: { type: "string", description: "Previous tree hash; unchanged trees return changed:false" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "set_value",
+    label: "Set Value",
+    description:
+      "Replace an editable element's value through UI Automation (ValuePattern) in one call - no click, no keystrokes, works on occluded windows. Use it for text fields, search boxes, combo entries and spin boxes instead of click_element + key_type.",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        path: { type: "string", description: "Stable index path from get_ui_tree, e.g. '0.2.5.1'" },
+        automation_id: { type: "string", description: "AutomationId to match" },
+        name: { type: "string", description: "Exact element name to match" },
+        type: { type: "string", description: "Control type to narrow the match (e.g. Edit)" },
+        value: { type: "string", description: "Replacement value" },
+      },
+      required: ["value"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "perform_action",
+    label: "Perform Action",
+    description:
+      "Invoke a UI Automation pattern on an element instead of clicking pixels: invoke (press a button/menu item), expand/collapse (tree, combo box), toggle (checkbox), select (list or tab item), focus, scroll-up/down/left/right. Moves no mouse and works on occluded windows; on failure the error lists the patterns the element does support.",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        path: { type: "string", description: "Stable index path from get_ui_tree, e.g. '0.2.5.1'" },
+        automation_id: { type: "string", description: "AutomationId to match" },
+        name: { type: "string", description: "Exact element name to match" },
+        type: { type: "string", description: "Control type to narrow the match (e.g. Button)" },
+        action: {
+          type: "string",
+          enum: ["invoke", "expand", "collapse", "toggle", "select", "focus", "scroll-up", "scroll-down", "scroll-left", "scroll-right"],
+          description: "Accessibility action to perform",
+        },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "select_text",
+    label: "Select Text",
+    description:
+      "Select a substring inside a text-bearing element through TextPattern (find + select), returning the selected text. Use it before copy, or to replace a field's content precisely without dragging the mouse.",
+    parameters: {
+      type: "object",
+      properties: {
+        hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        path: { type: "string", description: "Stable index path from get_ui_tree" },
+        automation_id: { type: "string", description: "AutomationId to match" },
+        name: { type: "string", description: "Exact element name to match" },
+        type: { type: "string", description: "Control type to narrow the match" },
+        text: { type: "string", description: "Substring to find and select" },
+        ignore_case: { type: "boolean", description: "Case-insensitive match (default false)" },
+      },
+      required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "paste",
+    label: "Paste Text",
+    description:
+      "Insert text atomically through the clipboard (Ctrl+V), then restore the previous clipboard content. Prefer this over key_type for multi-line text and for editors that submit on Enter, because a paste is one insertion instead of N keystrokes.",
+    parameters: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "Text to paste" },
+        hwnd: { type: "integer", description: "Optional window to activate first (the paste goes to the focused control)" },
+        settle_ms: { type: "integer", description: "Wait before restoring the clipboard (default 250)" },
+      },
+      required: ["text"],
       additionalProperties: false,
     },
   },

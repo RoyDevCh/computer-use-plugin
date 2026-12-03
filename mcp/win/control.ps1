@@ -59,16 +59,21 @@ public static class ComputerUseNative
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    // PW_RENDERFULLCONTENT (0x2) makes PrintWindow render GPU-composited windows
+    // (Chrome, Electron, UWP) off-screen, which is what lets us capture a window
+    // that another window occludes.
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+    // Physical Escape is the user's emergency stop for computer use: checked
+    // before every input action, so pressing Esc aborts the next one.
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-<<<<<<< HEAD
-=======
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
->>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     public delegate bool EnumProc(IntPtr h, IntPtr l);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -105,13 +110,13 @@ public static class ComputerUseNative
     public const int SW_RESTORE = 9;
 
     // ------------------------------------------------------------- helpers
-    static void MouseEvent(uint flags, int dx, int dy, uint data)
+    static uint MouseEvent(uint flags, int dx, int dy, uint data)
     {
         INPUT i = new INPUT();
         i.type = INPUT_MOUSE;
         i.U.mi.dx = dx; i.U.mi.dy = dy; i.U.mi.mouseData = data;
         i.U.mi.dwFlags = flags; i.U.mi.time = 0; i.U.mi.dwExtraInfo = IntPtr.Zero;
-        SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT)));
+        return SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT)));
     }
 
     static void KeyEvent(ushort vk, bool up, bool unicode = false)
@@ -119,7 +124,10 @@ public static class ComputerUseNative
         INPUT i = new INPUT();
         i.type = INPUT_KEYBOARD;
         i.U.ki.wVk = unicode ? (ushort)0 : vk;
-        i.U.ki.wScan = unicode ? vk : (ushort)0;
+        // Fill the scancode (MapVirtualKey) - without it, browsers cannot map
+        // the key to a physical key and report KeyboardEvent.code = "" (games
+        // keyed on e.code like "KeyW" silently never trigger).
+        i.U.ki.wScan = unicode ? vk : (ushort)MapVirtualKey(vk, 0);
         i.U.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (unicode ? KEYEVENTF_UNICODE : 0);
         i.U.ki.time = 0; i.U.ki.dwExtraInfo = IntPtr.Zero;
         SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT)));
@@ -180,7 +188,7 @@ public static class ComputerUseNative
     {
         {"ctrl",0x11},{"control",0x11},{"shift",0x10},{"alt",0x12},{"win",0x5B},{"meta",0x5B},{"cmd",0x5B},{"super",0x5B},
         {"enter",0x0D},{"return",0x0D},{"tab",0x09},{"esc",0x1B},{"escape",0x1B},{"backspace",0x08},{"bs",0x08},{"space",0x20},
-        {"up",0x26},{"down",0x28},{"left",0x25},{"right",0x27},{"home",0x24},{"end",0x23},{"pageup",0x21},{"pgup",0x21},{"pagedown",0x22},{"pgdn",0x22},
+        {"up",0x26},{"arrowup",0x26},{"down",0x28},{"arrowdown",0x28},{"left",0x25},{"arrowleft",0x25},{"right",0x27},{"arrowright",0x27},{"home",0x24},{"end",0x23},{"pageup",0x21},{"pgup",0x21},{"pagedown",0x22},{"pgdn",0x22},
         {"insert",0x2D},{"delete",0x2E},{"del",0x2E},{"capslock",0x14},{"caps",0x14},
         {"f1",0x70},{"f2",0x71},{"f3",0x72},{"f4",0x73},{"f5",0x74},{"f6",0x75},{"f7",0x76},{"f8",0x77},{"f9",0x78},{"f10",0x79},{"f11",0x7A},{"f12",0x7B},
         {"`",0xC0},{"-",0xBD},{"=",0xBB},{"[",0xDB},{"]",0xDD},{"\\",0xDC},{";",0xBA},{"'",0xDE},{",",0xBC},{".",0xBE},{"/",0xBF}
@@ -222,6 +230,312 @@ public static class ComputerUseNative
         };
     }
 
+    // ------------------------------------------------------- interrupt guard
+    public const string INTERRUPT_MESSAGE =
+        "USER_INTERRUPT: the user pressed the physical Escape key. Stop all Computer Use actions for this turn, do not retry, and tell the user you stopped.";
+
+    // Called before every input action. Their driver watches Esc continuously;
+    // a line-protocol request cannot, so the check happens at action entry -
+    // pressing Esc while the model is thinking stops the next action.
+    static void CheckInterrupt()
+    {
+        short state = 0;
+        try { state = GetAsyncKeyState(0x1B); } catch { return; }
+        if ((state & 0x8000) != 0) throw new Exception(INTERRUPT_MESSAGE);
+    }
+
+    // ------------------------------------------------------- element resolution
+    static string PatternNames(AutomationElement el)
+    {
+        var names = new List<string>();
+        try
+        {
+            foreach (var p in el.GetSupportedPatterns())
+                names.Add(p.ProgrammaticName.Replace("PatternIdentifiers.Pattern", ""));
+        }
+        catch { }
+        return string.Join(",", names.ToArray());
+    }
+
+    // Shared locator resolver: path (most stable) > automation_id > name/type.
+    // Returns null when the locator matched nothing.
+    static AutomationElement ResolveElement(IDictionary<string, object> args, out AutomationElement root, out long rootHwnd)
+    {
+        long hwnd = GetInt(args, "hwnd", 0);
+        IntPtr fg = GetForegroundWindow();
+        if (hwnd != 0) root = AutomationElement.FromHandle(new IntPtr(hwnd));
+        else if (fg != IntPtr.Zero) root = AutomationElement.FromHandle(fg);
+        else root = AutomationElement.RootElement;
+        if (root == null) throw new Exception("no accessible root element");
+
+        rootHwnd = 0;
+        try { rootHwnd = root.Current.NativeWindowHandle; } catch { }
+
+        string path = GetStr(args, "path", "");
+        string automationId = GetStr(args, "automation_id", "");
+        string name = GetStr(args, "name", "");
+        string type = GetStr(args, "type", "");
+
+        AutomationElement target = null;
+
+        if (path.Length > 0)
+        {
+            AutomationElement cur = root;
+            bool ok = true;
+            string[] segs = path.Split('.');
+            for (int i = 1; i < segs.Length && ok; i++)
+            {
+                int idx;
+                if (!int.TryParse(segs[i], out idx)) { ok = false; break; }
+                try
+                {
+                    var children = cur.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    if (idx < 0 || idx >= children.Count) { ok = false; break; }
+                    cur = children[idx];
+                }
+                catch { ok = false; break; }
+            }
+            if (ok) target = cur;
+        }
+        else if (automationId.Length > 0 || name.Length > 0 || type.Length > 0)
+        {
+            var queue = new Queue<AutomationElement>();
+            queue.Enqueue(root);
+            int walked = 0;
+            while (queue.Count > 0 && walked < 3000)
+            {
+                walked++;
+                var el = queue.Dequeue();
+                string elName = "", elAid = "", elType = "";
+                try { elName = el.Current.Name ?? ""; elAid = el.Current.AutomationId ?? ""; elType = UiTypeName(el); } catch { }
+                bool match = true;
+                if (automationId.Length > 0 && elAid != automationId) match = false;
+                if (name.Length > 0 && elName != name) match = false;
+                if (type.Length > 0 && !string.Equals(elType, type, StringComparison.OrdinalIgnoreCase)) match = false;
+                if (match) { target = el; break; }
+                try
+                {
+                    var children = el.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    foreach (AutomationElement child in children) queue.Enqueue(child);
+                }
+                catch { }
+            }
+        }
+
+        return target;
+    }
+
+    static AutomationElement RequireElement(IDictionary<string, object> args, string purpose, out long rootHwnd)
+    {
+        AutomationElement unusedRoot;
+        var el = ResolveElement(args, out unusedRoot, out rootHwnd);
+        if (el == null)
+            throw new Exception("element not found for " + purpose + " (locator priority: path > automation_id > name+type). Re-run get_ui_tree: the element indices may have changed.");
+        return el;
+    }
+
+    // ------------------------------------------------------- UIA value actions
+    static Dictionary<string, object> SetValue(IDictionary<string, object> args)
+    {
+        CheckInterrupt();
+        long rootHwnd;
+        var el = RequireElement(args, "set_value", out rootHwnd);
+        string value = GetStr(args, "value", "");
+
+        object pattern;
+        if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+            throw new Exception("element has no ValuePattern (supported: " + PatternNames(el) + "). Fall back to click_element + key_type.");
+
+        ((ValuePattern)pattern).SetValue(value);
+        string readBack = "";
+        try { readBack = ((ValuePattern)pattern).Current.Value ?? ""; } catch { }
+        return new Dictionary<string, object>{{"hwnd", rootHwnd},{"value", readBack}};
+    }
+
+    static Dictionary<string, object> PerformAction(IDictionary<string, object> args)
+    {
+        CheckInterrupt();
+        long rootHwnd;
+        var el = RequireElement(args, "perform_action", out rootHwnd);
+        string action = (GetStr(args, "action", "") ?? "").Trim().ToLowerInvariant();
+        if (action.Length == 0)
+            throw new Exception("action is required: invoke|expand|collapse|toggle|select|focus|scroll-up|scroll-down|scroll-left|scroll-right");
+
+        object pattern;
+        switch (action)
+        {
+            case "invoke":
+                if (!el.TryGetCurrentPattern(InvokePattern.Pattern, out pattern))
+                    throw new Exception("element has no InvokePattern (supported: " + PatternNames(el) + ")");
+                ((InvokePattern)pattern).Invoke();
+                break;
+            case "expand":
+            case "collapse":
+                if (!el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern))
+                    throw new Exception("element has no ExpandCollapsePattern (supported: " + PatternNames(el) + ")");
+                if (action == "expand") ((ExpandCollapsePattern)pattern).Expand();
+                else ((ExpandCollapsePattern)pattern).Collapse();
+                break;
+            case "toggle":
+                if (!el.TryGetCurrentPattern(TogglePattern.Pattern, out pattern))
+                    throw new Exception("element has no TogglePattern (supported: " + PatternNames(el) + ")");
+                ((TogglePattern)pattern).Toggle();
+                break;
+            case "select":
+                if (!el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern))
+                    throw new Exception("element has no SelectionItemPattern (supported: " + PatternNames(el) + ")");
+                ((SelectionItemPattern)pattern).Select();
+                break;
+            case "focus":
+                el.SetFocus();
+                break;
+            case "scroll-up":
+            case "scroll-down":
+            case "scroll-left":
+            case "scroll-right":
+                if (!el.TryGetCurrentPattern(ScrollPattern.Pattern, out pattern))
+                    throw new Exception("element has no ScrollPattern (supported: " + PatternNames(el) + ")");
+                var sp = (ScrollPattern)pattern;
+                if (action == "scroll-up") sp.Scroll(ScrollAmount.NoAmount, ScrollAmount.LargeDecrement);
+                else if (action == "scroll-down") sp.Scroll(ScrollAmount.NoAmount, ScrollAmount.LargeIncrement);
+                else if (action == "scroll-left") sp.Scroll(ScrollAmount.LargeDecrement, ScrollAmount.NoAmount);
+                else sp.Scroll(ScrollAmount.LargeIncrement, ScrollAmount.NoAmount);
+                break;
+            default:
+                throw new Exception("unknown action '" + action + "' (use invoke|expand|collapse|toggle|select|focus|scroll-up|scroll-down|scroll-left|scroll-right)");
+        }
+        return new Dictionary<string, object>{{"hwnd", rootHwnd},{"action", action}};
+    }
+
+    static Dictionary<string, object> SelectText(IDictionary<string, object> args)
+    {
+        CheckInterrupt();
+        long rootHwnd;
+        var el = RequireElement(args, "select_text", out rootHwnd);
+        string text = GetStr(args, "text", "");
+        if (string.IsNullOrEmpty(text)) throw new Exception("text is required");
+        bool ignoreCase = GetBool(args, "ignore_case", false);
+
+        object pattern;
+        if (!el.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+            throw new Exception("element has no TextPattern (supported: " + PatternNames(el) + "). Fall back to key_press ctrl+a.");
+
+        var tp = (TextPattern)pattern;
+        System.Windows.Automation.Text.TextPatternRange range = null;
+        try { range = tp.DocumentRange.FindText(text, false, ignoreCase); } catch { }
+        if (range == null)
+        {
+            string doc = "";
+            try { doc = tp.DocumentRange.GetText(400); } catch { }
+            throw new Exception("text not found in the element. Visible text starts: " + (doc.Length > 160 ? doc.Substring(0, 160) : doc));
+        }
+        try { range.ScrollIntoView(true); } catch { }
+        range.Select();
+        string selected = "";
+        try { selected = range.GetText(-1); } catch { }
+        return new Dictionary<string, object>{{"hwnd", rootHwnd},{"selected", selected}};
+    }
+
+    // Paste through the clipboard: one atomic insertion instead of N keystrokes,
+    // which is what makes multi-line text land correctly in editors that treat
+    // Enter as "submit".
+    static Dictionary<string, object> PasteText(IDictionary<string, object> args)
+    {
+        CheckInterrupt();
+        EnsureForeground(args);
+        string text = GetStr(args, "text", "") ?? "";
+        if (text.Length == 0) throw new Exception("text is required");
+
+        string saved = null;
+        bool hadText = false;
+        try { saved = Clipboard.GetText(); hadText = !string.IsNullOrEmpty(saved); } catch { }
+
+        Clipboard.SetText(text);
+        Sleep(80);
+        KeyEvent(0x11, false); Sleep(20);
+        KeyEvent(0x56, false); Sleep(20);
+        KeyEvent(0x56, true); Sleep(20);
+        KeyEvent(0x11, true);
+        Sleep(GetInt(args, "settle_ms", 250));
+
+        if (hadText)
+        {
+            try { Clipboard.SetText(saved); } catch { }
+        }
+        return new Dictionary<string, object>{{"chars", text.Length},{"clipboard_restored", hadText}};
+    }
+
+    // ------------------------------------------------------- window capture
+    static bool LooksBlank(Bitmap bmp)
+    {
+        int stepX = Math.Max(1, bmp.Width / 16);
+        int stepY = Math.Max(1, bmp.Height / 16);
+        Color first = Color.Empty;
+        bool allSame = true;
+        int sampled = 0;
+        for (int y = 0; y < bmp.Height; y += stepY)
+        {
+            for (int x = 0; x < bmp.Width; x += stepX)
+            {
+                Color c = bmp.GetPixel(x, y);
+                sampled++;
+                if (sampled == 1) first = c;
+                else if (c.ToArgb() != first.ToArgb()) allSame = false;
+            }
+        }
+        return sampled == 0 || allSame;
+    }
+
+    static Dictionary<string, object> ScreenshotWindow(IDictionary<string, object> args)
+    {
+        long hwndL = GetInt(args, "hwnd", 0);
+        IntPtr h = hwndL != 0 ? new IntPtr(hwndL) : GetForegroundWindow();
+        if (h == IntPtr.Zero) throw new Exception("no target window (pass hwnd or focus one)");
+
+        RECT rc;
+        if (!GetWindowRect(h, out rc)) throw new Exception("GetWindowRect failed for hwnd=" + hwndL);
+        int w = rc.Right - rc.Left;
+        int hh = rc.Bottom - rc.Top;
+        if (w <= 0 || hh <= 0) throw new Exception("window has no visible rect (minimized?) - call window_activate first");
+
+        string dir = GetStr(args, "dir", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".computer-use", "screenshots"));
+        Directory.CreateDirectory(dir);
+        string path = GetStr(args, "path", null);
+        if (string.IsNullOrEmpty(path)) path = Path.Combine(dir, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-win.png");
+
+        bool printed = false;
+        bool blank = true;
+        string method = "printwindow";
+        using (var bmp = new Bitmap(w, hh))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            {
+                IntPtr hdc = g.GetHdc();
+                try { printed = PrintWindow(h, hdc, 2); }
+                finally { g.ReleaseHdc(hdc); }
+            }
+            blank = LooksBlank(bmp);
+            if (!printed || blank)
+            {
+                try
+                {
+                    using (var g2 = Graphics.FromImage(bmp))
+                        g2.CopyFromScreen(rc.Left, rc.Top, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
+                    method = "screen";
+                    blank = LooksBlank(bmp);
+                }
+                catch { method = "none"; }
+            }
+            bmp.Save(path, ImageFormat.Png);
+        }
+
+        return new Dictionary<string, object>{
+            {"path", path},{"width", w},{"height", hh},{"hwnd", hwndL},
+            {"method", method},{"blank", blank},
+            {"title", GetWindowTitle(h)}
+        };
+    }
+
     static Dictionary<string, object> Screenshot(IDictionary<string, object> args)
     {
         var vs = SystemInformation.VirtualScreen;
@@ -251,15 +565,41 @@ public static class ComputerUseNative
 
     static Dictionary<string, object> MouseMove(IDictionary<string, object> args)
     {
+        int dx = GetInt(args, "dx", 0);
+        int dy = GetInt(args, "dy", 0);
+        int dur = Math.Max(0, GetInt(args, "duration_ms", 0));
+        if (GetBool(args, "relative", false))
+        {
+            // SendInput relative moves feed the raw-input pipeline, which is what
+            // pointer-locked apps (games, first-person viewports) listen to for
+            // look deltas - SetCursorPos does not generate raw input, so camera
+            // rotation in pointer-locked games never happened before. Emit the
+            // delta in small steps spread over duration_ms for smooth motion.
+            int steps = Math.Max(1, dur / 8);
+            for (int i = 0; i < steps; i++)
+            {
+                int sx = (dx * (i + 1)) / steps - (dx * i) / steps;
+                int sy = (dy * (i + 1)) / steps - (dy * i) / steps;
+                if (sx != 0 || sy != 0)
+                {
+                    if (MouseEvent(MOUSEEVENTF_MOVE, sx, sy, 0) == 0)
+                    {
+                        Sleep(10);
+                        MouseEvent(MOUSEEVENTF_MOVE, sx, sy, 0); // retry once on failure
+                    }
+                }
+                if (steps > 1) Sleep(dur / steps);
+            }
+            POINT q; GetCursorPos(out q);
+            return new Dictionary<string, object>{{"x", q.X},{"y", q.Y},{"relative", true},{"delta", new Dictionary<string, object>{{"dx", dx},{"dy", dy}}}};
+        }
         POINT p; GetCursorPos(out p);
         int x = GetInt(args, "x", int.MinValue);
         int y = GetInt(args, "y", int.MinValue);
-        int dx = GetInt(args, "dx", 0);
-        int dy = GetInt(args, "dy", 0);
         int nx = (x == int.MinValue) ? p.X + dx : x;
         int ny = (y == int.MinValue) ? p.Y + dy : y;
         SetCursorPos(nx, ny);
-        Sleep(GetInt(args, "duration_ms", 0));
+        if (dur > 0) Sleep(dur);
         return new Dictionary<string, object>{{"x", nx},{"y", ny}};
     }
 
@@ -275,6 +615,7 @@ public static class ComputerUseNative
 
     static Dictionary<string, object> MouseClick(IDictionary<string, object> args)
     {
+        CheckInterrupt();
         string button = GetStr(args, "button", "left").ToLowerInvariant();
         int clicks = Math.Max(1, GetInt(args, "clicks", 1));
         bool hasPos = args.ContainsKey("x") && args.ContainsKey("y");
@@ -309,31 +650,24 @@ public static class ComputerUseNative
 
     static Dictionary<string, object> MouseScroll(IDictionary<string, object> args)
     {
+        CheckInterrupt();
         int dx = GetInt(args, "dx", 0);
         int dy = GetInt(args, "dy", 0);
         int amount = GetInt(args, "amount", int.MinValue);
         if (amount != int.MinValue) dy = amount / 120;
         int times = Math.Max(1, GetInt(args, "times", 1));
-<<<<<<< HEAD
-=======
         // Report where the wheel events will be routed (window under the cursor
         // and the current foreground window) so callers can verify targeting:
         // SendInput wheel events scroll the window under the cursor.
         POINT cp; GetCursorPos(out cp);
         IntPtr under = WindowFromPoint(new POINT2 { X = cp.X, Y = cp.Y });
         IntPtr fg = GetForegroundWindow();
->>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
         for (int i = 0; i < times; i++)
         {
             if (dy != 0) MouseEvent(MOUSEEVENTF_WHEEL, 0, 0, (uint)(dy * 120));
             if (dx != 0) MouseEvent(MOUSEEVENTF_HWHEEL, 0, 0, (uint)(dx * 120));
             Sleep(GetInt(args, "interval_ms", 30));
         }
-<<<<<<< HEAD
-        return new Dictionary<string, object>{{"ok", true},{"dx", dx},{"dy", dy},{"times", times}};
-    }
-
-=======
         var res = new Dictionary<string, object>{{"ok", true},{"dx", dx},{"dy", dy},{"times", times}};
         res["cursor"] = new Dictionary<string, object>{{"x", cp.X},{"y", cp.Y}};
         res["window_under_cursor"] = under == IntPtr.Zero ? 0 : under.ToInt64();
@@ -346,9 +680,9 @@ public static class ComputerUseNative
 
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT2 p);
 
->>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     static Dictionary<string, object> MouseDrag(IDictionary<string, object> args)
     {
+        CheckInterrupt();
         int x1 = GetInt(args, "from_x", 0), y1 = GetInt(args, "from_y", 0);
         int x2 = GetInt(args, "to_x", 0), y2 = GetInt(args, "to_y", 0);
         int dur = Math.Max(0, GetInt(args, "duration_ms", 300));
@@ -370,17 +704,9 @@ public static class ComputerUseNative
 
     static Dictionary<string, object> KeyType(IDictionary<string, object> args)
     {
+        CheckInterrupt();
+        EnsureForeground(args);
         string text = GetStr(args, "text", "");
-<<<<<<< HEAD
-        int interval = GetInt(args, "interval_ms", 5);
-        foreach (char c in text)
-        {
-            KeyEvent((ushort)c, false, true);
-            KeyEvent((ushort)c, true, true);
-            if (interval > 0) Sleep(interval);
-        }
-        return new Dictionary<string, object>{{"ok", true},{"chars", text.Length}};
-=======
         string method = GetStr(args, "method", "auto"); // auto | clipboard | unicode
         // Clipboard paste path: atomic, IME-proof, preserves newlines. Preferred
         // for text with CJK/emoji/newlines or longer runs - per-char KEYEVENTF_UNICODE
@@ -440,11 +766,12 @@ public static class ComputerUseNative
     {
         foreach (char c in s) if (c > 127) return true;
         return false;
->>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     }
 
     static Dictionary<string, object> KeyPress(IDictionary<string, object> args)
     {
+        CheckInterrupt();
+        EnsureForeground(args);
         var keys = GetList(args, "keys");
         if (keys.Count == 0)
         {
@@ -466,6 +793,9 @@ public static class ComputerUseNative
 
     static Dictionary<string, object> KeyDownUp(IDictionary<string, object> args, bool down)
     {
+        // A held-down release is never an action the user wants to abort: if the
+        // interrupt check also ran here, a pressed Escape could never be released.
+        if (down) CheckInterrupt();
         string key = GetStr(args, "key", "");
         ushort vk;
         if (!TryVk(key, out vk)) throw new Exception("Unknown key: " + key);
@@ -482,6 +812,7 @@ public static class ComputerUseNative
 
     static Dictionary<string, object> ClipboardWrite(IDictionary<string, object> args)
     {
+        CheckInterrupt();
         string text = GetStr(args, "text", "");
         Clipboard.SetText(text ?? "");
         return new Dictionary<string, object>{{"ok", true},{"chars", (text ?? "").Length}};
@@ -509,6 +840,47 @@ public static class ComputerUseNative
         return new Dictionary<string, object>{{"windows", windows}};
     }
 
+    // SetForegroundWindow is subject to the Windows foreground lock: a process
+    // that does not own the foreground may be denied. Retry with the
+    // AttachThreadInput trick and VERIFY the result, since callers rely on the
+    // window actually receiving keyboard input afterwards.
+    static bool TryActivate(IntPtr target, int retryMs)
+    {
+        if (target == IntPtr.Zero) return false;
+        ShowWindow(target, SW_RESTORE);
+        bool becameForeground = GetForegroundWindow() == target;
+        for (int attempt = 0; attempt < 6 && !becameForeground; attempt++)
+        {
+            uint fgThread = 0, myThread = GetCurrentThreadId();
+            IntPtr fg = GetForegroundWindow();
+            if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgThread);
+            bool attached = false;
+            if (fgThread != 0 && fgThread != myThread) attached = AttachThreadInput(myThread, fgThread, true);
+            SetForegroundWindow(target);
+            if (attached) AttachThreadInput(myThread, fgThread, false);
+            Sleep(retryMs);
+            becameForeground = GetForegroundWindow() == target;
+        }
+        return becameForeground;
+    }
+
+    // Keyboard and clipboard-paste input goes to the FOREGROUND window, so a
+    // caller that named a window must have that window focused - otherwise the
+    // text lands in whatever the human had in front (this actually happened
+    // while testing: text was typed into an unrelated open document). Verify
+    // instead of assuming activation worked.
+    static void EnsureForeground(IDictionary<string, object> args)
+    {
+        long hwnd = GetInt(args, "hwnd", 0);
+        if (hwnd == 0) return;
+        IntPtr target = new IntPtr(hwnd);
+        if (GetForegroundWindow() == target) return;
+        if (!TryActivate(target, GetInt(args, "retry_ms", 80)))
+            throw new Exception(
+                "hwnd=" + hwnd + " could not be brought to the foreground, so keyboard input was NOT sent (it would have gone to another window). Call window_activate, check its foreground flag, or close whatever is on top.");
+        Sleep(GetInt(args, "delay_ms", 100));
+    }
+
     static Dictionary<string, object> WindowActivate(IDictionary<string, object> args)
     {
         IntPtr target = IntPtr.Zero;
@@ -530,33 +902,9 @@ public static class ComputerUseNative
             }, IntPtr.Zero);
         }
         if (target == IntPtr.Zero) return new Dictionary<string, object>{{"ok", false},{"error", "window not found"}};
-        ShowWindow(target, SW_RESTORE);
-<<<<<<< HEAD
-        SetForegroundWindow(target);
-        Sleep(GetInt(args, "delay_ms", 120));
-        return new Dictionary<string, object>{{"ok", true},{"hwnd", target.ToInt64()},{"title", GetWindowTitle(target)}};
-=======
-        // SetForegroundWindow is subject to the Windows foreground lock: a process
-        // that does not own the foreground may be denied. Retry with the
-        // AttachThreadInput trick and VERIFY the result, since callers rely on
-        // the window actually receiving keyboard input afterwards.
-        bool becameForeground = false;
-        for (int attempt = 0; attempt < 4 && !becameForeground; attempt++)
-        {
-            uint fgThread = 0, myThread = GetCurrentThreadId();
-            IntPtr fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgThread);
-            bool attached = false;
-            if (fgThread != 0 && fgThread != myThread) attached = AttachThreadInput(myThread, fgThread, true);
-            bool okFg = SetForegroundWindow(target);
-            if (attached) AttachThreadInput(myThread, fgThread, false);
-            Sleep(GetInt(args, "retry_ms", 60));
-            becameForeground = GetForegroundWindow() == target;
-            if (becameForeground || okFg) { if (!becameForeground) { Sleep(80); becameForeground = GetForegroundWindow() == target; } }
-        }
+        bool becameForeground = TryActivate(target, GetInt(args, "retry_ms", 60));
         Sleep(GetInt(args, "delay_ms", 120));
         return new Dictionary<string, object>{{"ok", true},{"hwnd", target.ToInt64()},{"title", GetWindowTitle(target)},{"foreground", becameForeground}};
->>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
     }
 
     // ------------------------------------------------- UI Automation tree
@@ -754,72 +1102,28 @@ public static class ComputerUseNative
         return res;
     }
 
+    // Compute the stable index path ("0.2.5.1") from root to target, matching
+    // the paths get_ui_tree returns, so get_ui_element results can be handed
+    // straight to click_element.
+    static bool FindIndexPath(AutomationElement cur, AutomationElement target, List<int> segs)
+    {
+        List<AutomationElement> children = new List<AutomationElement>();
+        try { foreach (AutomationElement ch in cur.FindAll(TreeScope.Children, Condition.TrueCondition)) children.Add(ch); }
+        catch { return false; }
+        for (int i = 0; i < children.Count; i++)
+        {
+            if (children[i] == target) { segs.Add(i); return true; }
+            var sub = new List<int>();
+            if (FindIndexPath(children[i], target, sub)) { segs.Add(i); segs.AddRange(sub); return true; }
+        }
+        return false;
+    }
+
     static Dictionary<string, object> GetUiElement(IDictionary<string, object> args)
     {
-        long hwnd = GetInt(args, "hwnd", 0);
+        long rootHwnd;
         AutomationElement root;
-        IntPtr fg = GetForegroundWindow();
-        if (hwnd != 0) root = AutomationElement.FromHandle(new IntPtr(hwnd));
-        else if (fg != IntPtr.Zero) root = AutomationElement.FromHandle(fg);
-        else root = AutomationElement.RootElement;
-        if (root == null) throw new Exception("no accessible root element");
-
-        long rootHwnd = 0;
-        try { rootHwnd = root.Current.NativeWindowHandle; } catch { }
-
-        string path = GetStr(args, "path", "");
-        string automationId = GetStr(args, "automation_id", "");
-        string name = GetStr(args, "name", "");
-        string type = GetStr(args, "type", "");
-
-        AutomationElement target = null;
-
-        if (path.Length > 0)
-        {
-            // navigate by stable index path, e.g. "0.2.5.1"
-            AutomationElement cur = root;
-            bool ok = true;
-            string[] segs = path.Split('.');
-            for (int i = 1; i < segs.Length && ok; i++)
-            {
-                int idx;
-                if (!int.TryParse(segs[i], out idx)) { ok = false; break; }
-                try
-                {
-                    var children = cur.FindAll(TreeScope.Children, Condition.TrueCondition);
-                    if (idx < 0 || idx >= children.Count) { ok = false; break; }
-                    cur = children[idx];
-                }
-                catch { ok = false; break; }
-            }
-            if (ok) target = cur;
-        }
-        else if (automationId.Length > 0 || name.Length > 0)
-        {
-            // BFS match on automation_id / name (+ optional type)
-            var queue = new Queue<AutomationElement>();
-            queue.Enqueue(root);
-            int walked = 0;
-            while (queue.Count > 0 && walked < 3000)
-            {
-                walked++;
-                var el = queue.Dequeue();
-                string elName = "", elAid = "", elType = "";
-                try { elName = el.Current.Name ?? ""; elAid = el.Current.AutomationId ?? ""; elType = UiTypeName(el); } catch { }
-                bool match = true;
-                if (automationId.Length > 0 && elAid != automationId) match = false;
-                if (name.Length > 0 && elName != name) match = false;
-                if (type.Length > 0 && !string.Equals(elType, type, StringComparison.OrdinalIgnoreCase)) match = false;
-                if (match) { target = el; break; }
-                try
-                {
-                    var children = el.FindAll(TreeScope.Children, Condition.TrueCondition);
-                    foreach (AutomationElement child in children) queue.Enqueue(child);
-                }
-                catch { }
-            }
-        }
-
+        AutomationElement target = ResolveElement(args, out root, out rootHwnd);
         if (target == null) return new Dictionary<string, object>{{ "found", false },{ "root_hwnd", rootHwnd }};
 
         string name2 = "", type2 = "Unknown", cls2 = "", aid2 = "";
@@ -847,6 +1151,12 @@ public static class ComputerUseNative
         res["clickable"] = clickable;
         res["automation_id"] = aid2;
         res["class"] = cls2;
+        res["path"] = "0";
+        if (target != root)
+        {
+            var segs = new List<int>();
+            if (FindIndexPath(root, target, segs)) res["path"] = "0." + string.Join(".", segs);
+        }
         return res;
     }
 
@@ -884,6 +1194,11 @@ public static class ComputerUseNative
                 case "window_activate": result = WindowActivate(pargs); break;
                 case "get_ui_tree": result = GetUiTree(pargs); break;
                 case "get_ui_element": result = GetUiElement(pargs); break;
+                case "set_value": result = SetValue(pargs); break;
+                case "perform_action": result = PerformAction(pargs); break;
+                case "select_text": result = SelectText(pargs); break;
+                case "paste": result = PasteText(pargs); break;
+                case "screenshot_window": result = ScreenshotWindow(pargs); break;
                 default: throw new Exception("Unknown action: " + action);
             }
             var full = new Dictionary<string, object>{{"ok", true},{"action", action},{"data", result}};
@@ -892,6 +1207,7 @@ public static class ComputerUseNative
         catch (Exception ex)
         {
             var full = new Dictionary<string, object>{{"ok", false},{"action", action},{"error", ex.Message}};
+            if (ex.Message != null && ex.Message.StartsWith("USER_INTERRUPT")) full["code"] = "USER_INTERRUPT";
             return ser.Serialize(full);
         }
     }

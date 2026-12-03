@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Computer Use",
+    "description": "让 Agent 看见并操作这台 Windows 电脑：用 UI Automation 控件树、Windows OCR 与本地 VLM 感知；用鼠标、键盘、剪贴板和窗口控制执行。"
+  }
+}

@@ -25,14 +25,10 @@
 **定位器优先级**：`path` > `automation_id` > `name+type`（点击用 `click_element`）。
 **坐标说明**：进程已声明 DPI-aware，所有坐标（rect、鼠标、截图区域）统一为**物理像素**，混合 DPI 多显示器下不会偏移。
 
-<<<<<<< HEAD
 ### 操作
 - `mouse_move` / `mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` — 完整鼠标控制
 - `key_type` — Unicode 安全键入（中文、emoji 均可）
 - `key_press` — 组合键（`ctrl+c`、`alt+tab`…）
-=======
-### 操作\n- `mouse_move` / `mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` — 完整鼠标控制\n- `key_type` — 文本键入（中文、emoji、换行均支持，见下方说明）\n- `key_press` — 组合键（`ctrl+c`、`alt+tab`…）\n\n#### key_type 说明（v1.0.1）\n\n`key_type` 默认（`method: auto`）自动选择输入方式：\n\n- **剪贴板粘贴**（含 CJK / emoji / 换行 / 超过 40 字符的文本）：原子写入 + Ctrl+V，天然免疫中文输入法（IME）干扰，换行 `\n` 原样保留。粘贴后自动恢复原剪贴板内容。\n- **逐字符 Unicode 事件**（短纯 ASCII 文本）：`KEYEVENTF_UNICODE` SendInput，`\n` 映射为 VK_RETURN（0x0A 单独发送会被大多数编辑器忽略），SendInput 失败自动重试。\n\n> 为什么不用纯 Unicode 事件？在中文键盘布局（IME 激活）下，快速连续发送的 Unicode 事件会被输入法吞字或重复（实测 "abc12345" 整段丢失、"mixed line" 变 "iiiiine"）；换行 0x0A 也被记事本等应用忽略。剪贴板粘贴则完全不受 IME 影响。\n> 显式指定：`key_type {text, method: "clipboard"}` 或 `method: "unicode"`。
->>>>>>> 5976991 (fix: IME-proof key_type (clipboard-first) + window_activate foreground hardening)
 - `clipboard_read` / `clipboard_write` — 剪贴板读写
 - `window_list` / `window_activate` — 窗口枚举与激活
 
@@ -269,3 +265,79 @@ curl -L -o ~/.computer-use/models/mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf \
 ## License
 
 MIT
+
+## 新增能力（v0.2）
+
+### mouse_move relative（指针锁定 / 游戏视角）
+
+普通桌面移动用 `SetCursorPos`（绝对坐标）；**指针锁定场景（游戏、第一人称视角）用 `relative: true`**：
+
+```json
+{ "dx": 260, "dy": -70, "relative": true, "duration_ms": 400 }
+```
+
+相对模式通过 `SendInput` 发送原始输入增量（而非 SetCursorPos），这是指针锁定应用监听 look delta 的唯一输入路径：此前鼠标移动无法转动游戏视角，现在可以。增量按 `duration_ms` 分步发送保证平滑；SendInput 失败自动重试一次。
+
+> 注意：Windows 可能按控制面板"指针速度"缩放相对增量，游戏视角灵敏度会相应变化，属正常现象。
+
+### 鼠标工具可选 `hwnd`（先激活窗口再操作）
+
+`mouse_click` / `mouse_down` / `mouse_up` / `mouse_scroll` / `mouse_drag` 支持可选 `hwnd` 参数：传入窗口句柄时，插件先激活该窗口再执行操作，避免"点击落在叠放窗口上"的问题：
+
+```json
+{ "x": 100, "y": 200, "hwnd": 198522 }
+```
+
+`click_element` 传入 `hwnd` 时同样会先激活窗口。
+
+### get_ui_element 返回 path
+
+`get_ui_element` 现在返回稳定索引 `path`（与 `get_ui_tree` 一致），可以直接传给 `click_element`，无需再依赖 `get_ui_tree`：
+
+```json
+{ "found": true, "path": "0.0.0", "name": "Text editor", "type": "Document", "rect": [...] }
+```
+
+同时修复了"仅传 `type` 无法搜索元素"的 bug（此前 type 必须搭配 name/automation_id 才会触发搜索）。
+
+### 测试
+
+`tests/run-tests.mjs` 插件自测（截图/OCR/鼠标/键盘/剪贴板/窗口/UIA）；`tests/v2-tests.mjs` 0.3 新能力（常驻驱动、window_state、set_value、perform_action、select_text、paste、遮挡截图、Esc 中断）；`tests/approval-tests.mjs` 审批门单测；`tests/game-e2e.mjs` 端到端测试（真实 3D FPS 游戏：点击开始、指针锁定视角、移动、射击、击杀得分、死亡重开）。运行：
+
+```bash
+node tests/run-tests.mjs       # 15 项基础能力
+node tests/v2-tests.mjs        # 10 项 0.3 能力
+node tests/approval-tests.mjs  # 9 项审批门
+node tests/game-e2e.mjs        # 游戏端到端（需游戏页面可达，数分钟）
+```
+
+前两个套件跑在自建的 WinForms 夹具（`tests/fixture-window.ps1`）上，**不驱动、不关闭用户自己打开的编辑器**。测试期间会真实移动鼠标键盘，请勿同时使用电脑。
+
+## 0.3：常驻驱动、UIA 动作、遮挡截图、Esc 急停
+
+对着 ChatGPT 桌面端 CUA 的差距逐项补齐，并修掉一个真实事故（测试把字打进了用户开着的 Notepad）。
+
+**常驻驱动（性能）**
+`control.ps1` 本来就是行长协议守护进程，但 `core.mjs` 每次调用都新起进程、重新 `Add-Type` 编译约 1000 行 C#。现在 `core.mjs` 维护**一个**驱动进程，请求按 FIFO 复用，空闲 5 分钟自动回收（`COMPUTER_USE_DAEMON_IDLE_MS`），单请求 120 s 超时（`COMPUTER_USE_ACTION_TIMEOUT_MS`）；驱动崩溃/挂起会丢弃进程并让在途请求失败，不会错配响应。实测：冷启动 ~700 ms，热调用 **<1 ms**。
+
+**UIA 动作（能力）**
+- `set_value`：ValuePattern 直接写值，返回回读值；无该 pattern 时报出元素支持的 pattern 列表
+- `perform_action`：invoke / expand / collapse / toggle / select / focus / scroll-up|down|left|right
+- `select_text`：TextPattern `FindText` + `Select`，返回选中内容
+- `paste`：写剪贴板 → Ctrl+V → 还原剪贴板（多行文本、回车即提交的编辑器）
+- `window_state`：一次调用返回窗口身份 + 控件树（+ 可选窗口截图），等价于 CUA 的 `get_window_state`
+
+控件查找逻辑抽成 `ResolveElement`（path > automation_id > name+type），`get_ui_element` 与新动作共用。
+
+**遮挡窗口截图**
+`screenshot` 新增 `hwnd`：`PrintWindow(PW_RENDERFULLCONTENT)` 优先，退化到屏幕拷贝；返回 `method`（printwindow/screen/none）与 `blank`（16×16 采样判断是否全同色）。`get_window_state` 级别的"逐窗口 + 弹层 zIndex"仍未实现——那需要 Windows.Graphics.Capture + D3D11 interop。
+
+**输入绑定窗口（安全修复）**
+键盘与粘贴只发给前台窗口。`key_type` / `key_press` / `paste` 现在接受 `hwnd`，先激活并**轮询校验前台确实是它**（`EnsureForeground`/`TryActivate`），不成立就报错**不发送**。此前测试套件因激活失败把 "cu-type-hello-99" 打进了用户打开的 `auth.json` 文档——该文本已撤销，测试夹具也改成自建 WinForms 窗口，不再碰用户应用。
+
+**Esc 急停**
+每次输入动作前用 `GetAsyncKeyState` 检查物理 Esc，按下则返回 `USER_INTERRUPT` 错误（带"停止本轮"的指令）；`key_up` 不检查，保证被按住的 Esc 永远能释放。
+
+**逐应用审批（DSH 侧）**
+`dsh/index.js`：`tools/pre-execute` 拦截 `mcp__computer-use__*` 的写工具，首次操作某应用时经 `ctx.approval` 询问"允许 Computer Use 操作 xxx？"，按会话+应用缓存；策略为 `never` 时按 `onNever` 处理（默认 `skip`）。9 项单测覆盖 per-app / session / never / 拒绝 / 服务异常失败关闭。
+

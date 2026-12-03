@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Computer Use",
+    "description": "Lets the agent see and drive this Windows desktop: UI Automation trees, Windows OCR and a local VLM for perception; mouse, keyboard, clipboard and windows for control."
+  }
+}

@@ -1,0 +1,48 @@
+# dsh-computer-use: the DSH half of the computer-use plugin.
+#
+# Two rows:
+#   1. `@deepseek-ai/dsh-mcp-client` runs the local computer-use MCP server and
+#      registers its tools on ctx.tools as `mcp__computer-use__<tool>`.
+#   2. this package's Host half gates the mutating ones behind per-application
+#      approval (ctx.approval), so the first time a session drives an app the
+#      human sees "Allow Computer Use to use chrome?".
+#
+# The driver is PowerShell + Add-Type (in-memory C#): no executable is written to
+# disk, so Smart App Control / WDAC never blocks it.
+- insert:
+    - id: mcp-computer-use
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        # `computer-use` is the namespace in every public tool name; it also
+        # fixes the `mcp__computer-use__` prefix the skill and the approval gate
+        # both match on.
+        serverName: computer-use
+        transport: stdio
+        command: node
+        args:
+          # Absolute path on purpose: the MCP client resolves args literally.
+          # Change this line if the server moves.
+          - 'C:/Users/rjq51/.dsh/mcp-servers/computer-use-plugin/mcp/server.mjs'
+        cwd: 'C:/Users/rjq51/.dsh/mcp-servers/computer-use-plugin'
+        # UIA walks on large apps, Windows OCR and a cold local-VLM run all take
+        # longer than the bridge's 60 s default; 5 min keeps vlm_perceive usable.
+        toolCallTimeoutMs: 300000
+        # A missing node, a moved server or a crashed driver must surface as a
+        # failed row instead of silently leaving the Agent without computer use.
+        failOnStartupError: true
+    - id: computer-use-approval
+      name: '@roydevch/dsh-computer-use'
+      config:
+        # per-app: ask once per application per session (ChatGPT CUA behaviour).
+        # session: ask once per session. off: no gate at all.
+        mode: per-app
+        # What to do when the session's approval policy is "never":
+        #   skip - the user already opted out of prompts (default)
+        #   deny - fail closed; mutating computer use cannot run
+        onNever: skip
+
+    # The skill body ships inside this bundle and is registered as a runtime
+    # skill only while the bundle is on, so switching it off also removes the
+    # skill from the catalog (no global copy under ~/.dsh/skills).
+    - id: computer-use-skill
+      name: '@roydevch/dsh-computer-use/skill'
