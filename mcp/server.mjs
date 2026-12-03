@@ -1,5 +1,5 @@
 // server.mjs - MCP (Model Context Protocol) stdio server for computer-use.
-// Speaks MCP over stdio (JSON-RPC 2.0). Each tool call spawns control.ps1.
+// Speaks MCP over stdio (JSON-RPC 2.0).
 //
 // Wire format per MCP spec:
 //   -> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{...}}
@@ -37,28 +37,62 @@ rl.on("line", (line) => {
   try {
     msg = JSON.parse(trimmed);
   } catch {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error" },
+    }) + "\n");
     return;
   }
 
+  const hasId = msg !== null && typeof msg === "object" && Object.hasOwn(msg, "id");
   const respond = (result) => {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+    if (hasId) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
+    }
   };
   const respondError = (code, message) => {
-    process.stdout.write(
-      JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code, message } }) + "\n"
-    );
+    if (hasId) {
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code, message } }) + "\n"
+      );
+    }
   };
+
+  if (
+    msg === null ||
+    typeof msg !== "object" ||
+    Array.isArray(msg) ||
+    msg.jsonrpc !== "2.0" ||
+    typeof msg.method !== "string"
+  ) {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: hasId ? msg.id : null,
+      error: { code: -32600, message: "Invalid Request" },
+    }) + "\n");
+    return;
+  }
+
+  // MCP notifications have no response. In particular, tools/call is a
+  // request and must never perform a desktop action without a response ID.
+  if (!hasId && msg.method !== "notifications/initialized") {
+    return;
+  }
 
   if (msg.method === "initialize") {
     respond({
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: "computer-use", version: "0.1.0" },
+      serverInfo: { name: "computer-use", version: "0.3.0" },
     });
     return;
   }
-  if (msg.method === "notifications/initialized" || msg.method === "ping") {
-    if (msg.id !== undefined && msg.id !== null) respond({});
+  if (msg.method === "notifications/initialized") {
+    return;
+  }
+  if (msg.method === "ping") {
+    respond({});
     return;
   }
   if (msg.method === "tools/list") {
@@ -66,7 +100,19 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "tools/call") {
-    const { name, arguments: args } = msg.params ?? {};
+    const params = msg.params;
+    if (
+      !params ||
+      typeof params !== "object" ||
+      Array.isArray(params) ||
+      typeof params.name !== "string" ||
+      (params.arguments !== undefined &&
+        (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments)))
+    ) {
+      respondError(-32602, "Invalid tools/call parameters");
+      return;
+    }
+    const { name, arguments: args } = params;
     const tool = TOOLS.find((t) => t.name === name);
     if (!tool) {
       respondError(-32602, `Unknown tool: ${name}`);

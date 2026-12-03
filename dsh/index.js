@@ -60,6 +60,8 @@ export function apply(ctx, config) {
 
   /** sessionId -> true, and `${sessionId}\u0000${app}` -> true for per-app mode. */
   const granted = new Map();
+  /** Share one in-flight approval prompt between concurrent calls for the same grant. */
+  const pendingApprovals = new Map();
   /** probe cache: 'foreground' | `hwnd:<n>` -> { app, at } */
   const appCache = new Map();
 
@@ -121,33 +123,45 @@ export function apply(ctx, config) {
     const grantKey = mode === "session" ? sessionId : `${sessionId}\u0000${app}`;
     if (granted.has(grantKey)) return next();
 
-    let outcome = "unavailable";
-    try {
-      outcome = await ctx.approval.request({
-        agent,
-        toolName,
-        callId: exec.callId,
-        reason: `Computer Use wants to control ${app}`,
-        displayReason: {
-          en: `Allow Computer Use to use ${app}?`,
-          zh: `允许 Computer Use 操作 ${app}？`,
-        },
-        signal: exec.signal,
-      });
-    } catch (error) {
+    let approval = pendingApprovals.get(grantKey);
+    if (!approval) {
+      approval = Promise.resolve()
+        .then(() =>
+          ctx.approval.request({
+            agent,
+            toolName,
+            callId: exec.callId,
+            reason: `Computer Use wants to control ${app}`,
+            displayReason: {
+              en: `Allow Computer Use to use ${app}?`,
+              zh: `允许 Computer Use 操作 ${app}？`,
+            },
+            signal: exec.signal,
+          }),
+        )
+        .then(
+          (outcome) => ({ outcome }),
+          (error) => ({ error }),
+        );
+      pendingApprovals.set(grantKey, approval);
+    }
+
+    const result = await approval;
+    if (pendingApprovals.get(grantKey) === approval) pendingApprovals.delete(grantKey);
+    if (result.error) {
       return {
         kind: "deny",
-        reason: `Computer Use approval failed closed: ${error?.message ?? String(error)}`,
+        reason: `Computer Use approval failed closed: ${result.error?.message ?? String(result.error)}`,
       };
     }
 
-    if (outcome === "allowed-once") {
+    if (result.outcome === "allowed-once") {
       granted.set(grantKey, true);
       return next();
     }
     return {
       kind: "deny",
-      reason: `Computer Use was not approved to control ${app} (${outcome}). Tell the user which application you needed and why.`,
+      reason: `Computer Use was not approved to control ${app} (${result.outcome}). Tell the user which application you needed and why.`,
     };
   });
 }

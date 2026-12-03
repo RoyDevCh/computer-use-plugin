@@ -106,6 +106,7 @@ function spawnDaemon() {
   child.stderr.on("data", (chunk) => {
     state.stderr = (state.stderr + String(chunk)).slice(-4000);
   });
+  child.stdin.on("error", (error) => die(`computer-use driver input failed: ${error.message}`));
   child.on("close", (code) => die(`computer-use driver exited (code ${code})`));
   child.on("error", (error) => die(`computer-use driver failed to start: ${error.message}`, true));
 
@@ -118,11 +119,12 @@ function ensureDaemon() {
   return daemon;
 }
 
-function stopDaemon(state) {
+function stopDaemon(state, reason = new Error("computer-use driver stopped")) {
   if (!state || state.dead) return;
   state.dead = true;
   if (state.idleTimer) clearTimeout(state.idleTimer);
   if (daemon === state) daemon = null;
+  for (const pending of state.pending.splice(0)) pending.fail(reason);
   try { state.child.stdin.end(); } catch {}
   try { state.child.kill(); } catch {}
 }
@@ -133,8 +135,10 @@ function send(state, action, args) {
       timer: setTimeout(() => {
         // A driver that stopped answering cannot be reused: its next response
         // would settle the wrong request, so drop the process instead.
-        stopDaemon(state);
-        reject(new Error(`computer-use action "${action}" timed out after ${actionTimeoutMs} ms`));
+        stopDaemon(
+          state,
+          new Error('computer-use action "' + action + '" timed out after ' + actionTimeoutMs + " ms"),
+        );
       }, actionTimeoutMs),
       settle(line) {
         clearTimeout(pending.timer);
@@ -342,7 +346,8 @@ export async function runTool(name, args = {}) {
 const CONFIG_PATH = path.join(os.homedir(), ".computer-use", "config.json");
 const STATE_DIR = path.join(os.homedir(), ".computer-use");
 
-let vlmProc = null; // llama-server child spawned by this process (MCP server mode)
+const vlmProcesses = new Map();
+const vlmStarts = new Map();
 
 export function loadConfig() {
   try {
@@ -485,6 +490,21 @@ async function findPidOnPort(port) {
 }
 
 export async function ensureVlmServer(cfg) {
+  const profile = cfg.profile ?? "default";
+  let starting = vlmStarts.get(profile);
+  if (!starting) {
+    starting = ensureVlmServerOnce(cfg);
+    vlmStarts.set(profile, starting);
+  }
+
+  try {
+    await starting;
+  } finally {
+    if (vlmStarts.get(profile) === starting) vlmStarts.delete(profile);
+  }
+}
+
+async function ensureVlmServerOnce(cfg) {
   const baseUrl = cfg.base_url ?? "http://127.0.0.1:8080/v1";
   const port = new URL(baseUrl).port || 8080;
 
@@ -576,9 +596,21 @@ export async function ensureVlmServer(cfg) {
   ];
   if (cfg.extra_args) args.push(...cfg.extra_args);
 
-  vlmProc = spawn(bin, args, { windowsHide: true, stdio: "ignore", detached: true });
-  vlmProc.unref();
-  try { fs.writeFileSync(stateFiles(cfg).pid, String(vlmProc.pid)); } catch {}
+  const serverProcess = spawn(bin, args, { windowsHide: true, stdio: "ignore", detached: true });
+  const profile = cfg.profile ?? "default";
+  let spawnError = null;
+  vlmProcesses.set(profile, serverProcess);
+  serverProcess.once("exit", () => {
+    if (vlmProcesses.get(profile) === serverProcess) vlmProcesses.delete(profile);
+  });
+  serverProcess.once("error", (error) => {
+    spawnError = error;
+    if (vlmProcesses.get(profile) === serverProcess) vlmProcesses.delete(profile);
+  });
+  serverProcess.unref();
+  if (serverProcess.pid) {
+    try { fs.writeFileSync(stateFiles(cfg).pid, String(serverProcess.pid)); } catch {}
+  }
   touchActivity(cfg);
 
   // wait for readiness (a server started by a concurrent caller also counts)
@@ -588,10 +620,13 @@ export async function ensureVlmServer(cfg) {
       touchActivity(cfg);
       return;
     }
-    if (vlmProc.exitCode !== null) {
+    if (spawnError || serverProcess.exitCode !== null) {
       // our spawn died; if nothing else took the port, fail
       if (!(await vlmServerAliveOnce(cfg))) {
-        throw new Error(`llama-server exited with code ${vlmProc.exitCode} - check ~/.computer-use/models/llama-server.log`);
+        const reason = spawnError
+          ? `failed to start: ${spawnError.message}`
+          : `exited with code ${serverProcess.exitCode}`;
+        throw new Error(`llama-server ${reason} - check ~/.computer-use/models/llama-server.log`);
       }
       return;
     }
@@ -656,13 +691,15 @@ async function stopVlmServer(cfg) {
     }
   };
   // 1. kill our spawned child if any
-  if (vlmProc && vlmProc.exitCode === null) {
+  const profile = cfg.profile ?? "default";
+  const serverProcess = vlmProcesses.get(profile);
+  if (serverProcess && serverProcess.exitCode === null) {
     try {
-      vlmProc.kill();
+      serverProcess.kill();
       stopped = true;
     } catch {}
-    vlmProc = null;
   }
+  if (vlmProcesses.get(profile) === serverProcess) vlmProcesses.delete(profile);
   // 2. kill the recorded pid (may be from another cli process)
   try {
     const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
@@ -907,8 +944,6 @@ export const TOOLS = [
       properties: {
         ...posXY,
         button: { type: "string", enum: ["left", "right", "middle"], description: "Button (default: left)" },
-        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
-        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
         hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
         clicks: { type: "integer", description: "1 = single, 2 = double click" },
       },

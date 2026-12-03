@@ -32,8 +32,6 @@
 - `clipboard_read` / `clipboard_write` — 剪贴板读写
 - `window_list` / `window_activate` — 窗口枚举与激活
 
-**感知模式选择**：标准应用（资源管理器、设置、IDE、浏览器）优先 `get_ui_tree` → 纯文字场景用 `ocr_screen` → 游戏/自绘 UI/需要视觉判断时才截屏给多模态模型。
-
 ## 架构
 
 ```
@@ -324,7 +322,9 @@ MIT
 ```bash
 node tests/run-tests.mjs       # 15 项基础能力
 node tests/v2-tests.mjs        # 10 项 0.3 能力
-node tests/approval-tests.mjs  # 9 项审批门
+node tests/approval-tests.mjs  # 10 项审批门
+node tests/mcp-protocol-tests.mjs # MCP JSON-RPC 协议与通知行为
+node tests/vlm-lifecycle-tests.mjs # VLM profile 并发启动
 node tests/game-e2e.mjs        # 游戏端到端（需游戏页面可达，数分钟）
 ```
 
