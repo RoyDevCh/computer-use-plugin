@@ -9,7 +9,7 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
 
 插件通过 MCP server `computer-use` 提供工具，可直接完成本机桌面操作。
 
-在 DeepSeek Harness 里这些工具由 `@roydevch/dsh-computer-use` bundle（`~/.dsh/mcp-servers/computer-use-plugin/dsh`）桥接，模型实际看到的名字带前缀：`mcp__computer-use__get_ui_tree`。本文件正文用短名，调用时加上这个前缀。`mcp/core.mjs` 常驻一个 `control.ps1` 驱动进程（`Add-Type` 内存编译 C#）：冷启动约 700 ms，之后热调用 <1 ms，空闲 5 分钟自动回收；同一界面不要反复重取整棵树，改传上次的 `hash` 做差分。
+在 DeepSeek Harness 里这些工具由 `@roydevch/dsh-computer-use` bundle（`~/.dsh/mcp-servers/computer-use-plugin/dsh`）桥接，模型实际看到的名字带前缀：`mcp__computer-use__get_ui_tree`。本文件正文用短名，调用时加上这个前缀。`mcp/core.mjs` 常驻一个 `control.ps1` 驱动进程（`Add-Type` 内存编译 C#）：冷启动约 700 ms，之后热调用 <1 ms，空闲 5 分钟自动回收。`get_ui_tree` 返回的 `path` 是当前 UIA 树结构中的索引，不能假定界面变化后仍然有效。每个动作前获取完整树，动作后再次获取完整树并验证结果，再从新树定位下一步元素。不要在动作后只传旧 `hash` 做差分来代替完整树，因为未变化时差分结果不包含 `elements`。
 
 ## 工具列表
 
@@ -17,7 +17,7 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
 | --- | --- |
 | `get_ui_tree` | **首选感知**：UIA 控件树（id/parent/path/name/type/rect/clickable），默认去装饰节点，支持 filter / summary / hash 差分 |
 | `window_state` | **一次观察**：窗口身份（hwnd/title）+ 控件树，可选窗口截图（`screenshot:true`，被遮挡也能抓） |
-| `get_ui_element` | 按稳定定位器（path / automation_id / name+type）重新定位元素，返回最新坐标 |
+| `get_ui_element` | 按定位器（path / automation_id / name+type）重新定位元素，返回最新坐标 |
 | `click_element` | **点击首选**：定位 → 刷新坐标 → 点击，一步完成 |
 | `set_value` | **改写首选**：UIA ValuePattern 直接写值（文本框/搜索框/下拉编辑框），不点、不打字 |
 | `perform_action` | 调 UIA 动作而不点像素：invoke / expand / collapse / toggle / select / focus / scroll-* |
@@ -74,6 +74,12 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
 4. 最终兑底：`screenshot` + 用多模态能力读图
 5. 显存不足时：提示用户关应用，或换更小模型 profile（README 有显存推荐表）
 
+## UIA 动态菜单的边界
+
+WinUI 或自绘菜单的 flyout 可能不会出现在 UI Automation 树里。实测 Win11 记事本的 File MenuItem 调用 invoke 或 expand 会返回成功，但菜单没有展开，树中也没有 New、Open、Save。工具返回成功只表示动作调用成功，仍要检查界面状态。
+
+遇到菜单内容缺失时，先用应用支持的快捷键或键盘导航，例如保存可用 Ctrl+S。没有合适的键盘路径时，改用 OCR 或截图观察并验证 flyout，不要对缺失的 UIA 节点反复执行动作。
+
 
 ## 图片文件分析（上传的图片 / 本地图片文件）
 
@@ -92,8 +98,8 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
 
 **定位器优先级（严格按此顺序）**：
 
-1. **`path`**（最稳）：`get_ui_tree` 返回的稳定索引路径（如 `"0.2.5.1"`），UI 布局变化后依然有效
-2. **`automation_id`**：稳定控件 ID（`get_ui_tree` 加 `include_ids: true` 获取），布局变化但控件 ID 不变时有效
+1. **`path`**：`get_ui_tree` 返回的树结构索引（如 `"0.2.5.1"`），只对当前树结构有效。插入、删除或展开节点后索引可能漂移
+2. **`automation_id`**：控件 ID（`get_ui_tree` 加 `include_ids: true` 获取），通常比树索引更能承受兄弟节点变化。布局会动态变化时，单独传 `automation_id`，不要同时传可能过期的 `path`，因为工具优先按 path 查找
 3. **`name` + `type`**：精确名称 + 控件类型，仅在以上两者都不可用时使用（名称可能随内容变化）
 
 **点击方式（按优先级）**：
@@ -108,9 +114,9 @@ description: 操作本机 Windows 电脑的 computer use 工具集（UI 树感�
 1. **先 `screen_info` 再操作**：坐标基于虚拟屏幕（多显示器），先获取边界避免点到屏幕外。
 2. **输入前确认焦点**：`key_type` / `key_press` 作用于前台窗口，必要时先 `window_activate`。
 3. **不可逆操作先确认**：见下节《确认策略》。删除、发送、支付、安装、改权限这类动作，即使用户此前说过“帮我弄好”，也要在真正点下去之前把将要发生的事说清楚。
-4. **失败处理**：工具返回 error 或空树时，先 `screen_info` / 换感知方式，不要盲目重试。
+4. **失败处理**：`perform_action` 报 `element not found` 时，重新获取完整 `get_ui_tree` 并从新树定位，不要重试旧 path。菜单动作返回成功也要重新观察界面。空树或 UIA 不完整时，按感知策略切换到 OCR / 截图。
 5. **长任务节奏**：操作之间留有延时，密集操作注意节奏。
-6. **观察→单动作→复验**：元素 `path`、坐标、截图都只对产生它的那次观察有效；做完一个动作就重新取一次状态，不要连点。
+6. **观察→单动作→复验**：先调用不带旧 `hash` 的 `get_ui_tree`，从完整结果选 locator；执行一个动作后，再调用不带旧 `hash` 的 `get_ui_tree` 验证界面并取得新 path。不要跨动作复用旧 path、坐标或截图来继续定位。
 
 ## 确认策略
 

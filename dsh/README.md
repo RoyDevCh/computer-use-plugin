@@ -16,7 +16,7 @@ Windows 控制核心是 `mcp/win/control.ps1`（PowerShell + `Add-Type` 内存�
 
 ## 工具（28 个）
 
-**感知**：`get_ui_tree`（首选，UIA 控件树 + 稳定 `path`，`hash` 差分）、`window_state`（一次拿窗口身份 + 树 + 可选窗口截图）、`get_ui_element`、`get_screen_elements`（UIA+OCR 融合）、`ocr_screen`、`screenshot`（传 `hwnd` 抓单窗口）、`screen_info`
+**感知**：`get_ui_tree`（首选，UIA 控件树 + 当前树结构索引 `path`，`hash` 差分）、`window_state`（一次拿窗口身份 + 树 + 可选窗口截图）、`get_ui_element`、`get_screen_elements`（UIA+OCR 融合）、`ocr_screen`、`screenshot`（传 `hwnd` 抓单窗口）、`screen_info`
 
 **动作（UIA，不点像素、不抢鼠标）**：`set_value`（ValuePattern 写值）、`perform_action`（invoke / expand / collapse / toggle / select / focus / scroll-*）、`select_text`（TextPattern 选中子串）、`click_element`（定位→刷新→点击）
 

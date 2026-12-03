@@ -13,8 +13,8 @@
 ## 功能
 
 ### 感知（结构化优先，按性价比排序）
-- `get_ui_tree` — **首选**：UI Automation 控件树（id/parent/**path 稳定索引**/name/type/rect/clickable），**默认自动剔除装饰节点**（无名称+不可点击+非容器），支持 `filter`、`summary`（高层紧凑结构）、`scope`、`max_walk`；返回 `stats`（walked/clickable/named）供判断；hash 差分（显式传上次 hash 可跳过未变化树）
-- `get_ui_element` — 按稳定定位器（path / automation_id / name+type）重新定位元素，返回最新坐标
+- `get_ui_tree` — **首选**：UI Automation 控件树（id/parent/**path 树索引，仅对当前结构有效**/name/type/rect/clickable），**默认自动剔除装饰节点**（无名称+不可点击+非容器），支持 `filter`、`summary`（高层紧凑结构）、`scope`、`max_walk`；返回 `stats`（walked/clickable/named）供判断；hash 差分（显式传上次 hash 可跳过未变化树）
+- `get_ui_element` — 按定位器（path / automation_id / name+type）重新定位元素，返回最新坐标
 - `click_element` — **点击首选**：定位 → 刷新坐标 → 点击一步完成（支持 path/automation_id/name+type 定位器）
 - `get_screen_elements` — **融合感知**：UIA 树 + OCR 一次调用合并（空 Name 用 OCR 补全，未覆盖的 OCR 行单独返回 `ocr_only`）
 - `ocr_screen` — Windows 内置 OCR：屏幕/区域文字 + 坐标（零依赖，支持中文）
@@ -307,7 +307,7 @@ MIT
 
 ### get_ui_element 返回 path
 
-`get_ui_element` 现在返回稳定索引 `path`（与 `get_ui_tree` 一致），可以直接传给 `click_element`，无需再依赖 `get_ui_tree`：
+`get_ui_element` 现在返回当前 UIA 树中的结构索引 `path`，可直接传给紧接着的 `click_element`。界面节点变化后要重新获取 UI 树并定位：
 
 ```json
 { "found": true, "path": "0.0.0", "name": "Text editor", "type": "Document", "rect": [...] }
