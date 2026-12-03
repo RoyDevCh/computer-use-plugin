@@ -77,6 +77,23 @@ node install.mjs        # 安装到 ~/.pi/agent/extensions/
 
 安装后可在对话中直接说："截个屏看看现在屏幕上有啥"，或查看 `/plugins` 里的 Computer Use 插件详情。插件启用时 `skills/computer-use` 的规范会自动注入。
 
+### DeepSeek Harness（DSH）
+
+DSH 侧多一层 `dsh/` bundle：把 MCP server 接进每个 Agent 的工具列表（工具名带 `mcp__computer-use__` 前缀），并给"会改变桌面状态"的调用加上逐应用审批门。
+
+1. 把仓库放到一个固定目录，下文用 `<PLUGIN_DIR>` 指代（例：`C:/Users/me/.dsh/mcp-servers/computer-use-plugin`，Windows 路径用正斜杠）；
+2. 编辑 `dsh/cordis.patch.yml`，把两处 `<PLUGIN_DIR>` 换成实际绝对路径（`args` 里的 server 路径与 `cwd`；MCP client 按字面解析，不做环境变量展开）；
+3. 安装并确认：
+
+```
+plugin_manager action=install_bundle target=<PLUGIN_DIR>/dsh
+plugin_manager action=list_plugins    # mcp-computer-use / computer-use-approval / computer-use-skill 均应为 active
+```
+
+4. 调 `mcp__computer-use__screen_info` 应返回虚拟屏尺寸与前台窗口；Plugins 页面显示 "Computer Use" 标题与图标。
+
+审批门默认 `mode: per-app`（同一会话对同一应用只问一次），可改 `session` 或 `off`；会话审批策略为 `never` 时由 `onNever` 决定 `skip`（默认，视为已放弃弹窗）还是 `deny`（失败关闭）。卸载：`plugin_manager action=remove_bundle target=@roydevch/dsh-computer-use`。
+
 ### 其他 MCP 客户端
 
 ```json

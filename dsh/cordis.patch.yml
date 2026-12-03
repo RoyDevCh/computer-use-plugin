@@ -20,10 +20,12 @@
         transport: stdio
         command: node
         args:
-          # Absolute path on purpose: the MCP client resolves args literally.
-          # Change this line if the server moves.
-          - 'C:/Users/rjq51/.dsh/mcp-servers/computer-use-plugin/mcp/server.mjs'
-        cwd: 'C:/Users/rjq51/.dsh/mcp-servers/computer-use-plugin'
+          # Absolute path on purpose: the MCP client resolves args literally
+          # (no env expansion). Replace <PLUGIN_DIR> with the directory this
+          # repo lives in, forward slashes, no trailing slash, e.g.
+          #   C:/Users/me/.dsh/mcp-servers/computer-use-plugin
+          - '<PLUGIN_DIR>/mcp/server.mjs'
+        cwd: '<PLUGIN_DIR>'
         # UIA walks on large apps, Windows OCR and a cold local-VLM run all take
         # longer than the bridge's 60 s default; 5 min keeps vlm_perceive usable.
         toolCallTimeoutMs: 300000

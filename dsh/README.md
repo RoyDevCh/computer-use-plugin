@@ -1,6 +1,6 @@
 # Computer Use for DeepSeek Harness
 
-DSH 侧的 Computer Use 插件：把 `~/.dsh/mcp-servers/computer-use-plugin` 里的本机 computer-use MCP server 接进 **每个 Agent 的工具列表**（工具名形如 `mcp__computer-use__get_ui_tree`），并给"会改变桌面状态"的调用加上**逐应用审批门**。
+DSH 侧的 Computer Use 插件：把 `<PLUGIN_DIR>`（仓库所在目录，见根 README 的「DeepSeek Harness（DSH）」）里的本机 computer-use MCP server 接进 **每个 Agent 的工具列表**（工具名形如 `mcp__computer-use__get_ui_tree`），并给"会改变桌面状态"的调用加上**逐应用审批门**。
 
 Windows 控制核心是 `mcp/win/control.ps1`（PowerShell + `Add-Type` 内存编译 C#，不落盘可执行文件，因此不受 Smart App Control / WDAC 拦截）。本 bundle 只做两件事：接线，以及审批。
 
@@ -34,13 +34,16 @@ Windows 控制核心是 `mcp/win/control.ps1`（PowerShell + `Add-Type` 内存�
 
 ## 安装与验证
 
+0. 把 `cordis.patch.yml` 里两处 `<PLUGIN_DIR>` 换成仓库的绝对路径（正斜杠、结尾不带斜杠）；
+1. 安装 bundle：
+
 ```
-plugin_manager action=install_bundle target=C:\Users\rjq51\.dsh\mcp-servers\computer-use-plugin\dsh
+plugin_manager action=install_bundle target=<PLUGIN_DIR>/dsh
 ```
 
-1. `plugin_manager action=list_plugins` 里 `mcp-computer-use` 与 `computer-use-approval` 都应为 `active`；
-2. 调 `mcp__computer-use__screen_info`，返回虚拟屏尺寸与前台窗口；
-3. Plugins 页面显示 "Computer Use" 标题与图标。
+2. `plugin_manager action=list_plugins` 里 `mcp-computer-use`、`computer-use-approval`、`computer-use-skill` 都应为 `active`；
+3. 调 `mcp__computer-use__screen_info`，返回虚拟屏尺寸与前台窗口；
+4. Plugins 页面显示 "Computer Use" 标题与图标。
 
 卸载：`plugin_manager action=remove_bundle target=@roydevch/dsh-computer-use`。
 
@@ -72,7 +75,7 @@ node tests/approval-tests.mjs   # 9 项：审批门（per-app / session / never 
 
 ## 安全
 
-工具真实控制鼠标、键盘和剪贴板。确认策略见技能 `~/.dsh/skills/computer-use/SKILL.md`（删除、发送、支付、安装、改权限前必须当场确认）；截图默认落在 `~/.computer-use/screenshots/`，可能含敏感信息。
+工具真实控制鼠标、键盘和剪贴板。确认策略见 bundle 内技能 `skills/computer-use/SKILL.md`（删除、发送、支付、安装、改权限前必须当场确认）；截图默认落在 `~/.computer-use/screenshots/`，可能含敏感信息。
 
 ## License
 

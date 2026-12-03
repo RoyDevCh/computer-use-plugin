@@ -9,7 +9,8 @@
 //   5. killing an enemy (aim by strafing, verify score/enemy count)
 //   6. game-over -> restart button -> HUD restored
 //
-// Run:  node tests/game-e2e.mjs
+// Run:  set CU_GAME_FILE=<path to index.html>   (optional, defaults to ../fps-game)
+//       node tests/game-e2e.mjs
 // NOTE: takes a few minutes and moves the real mouse/keyboard. Do not touch
 // the machine while it runs.
 
@@ -18,8 +19,20 @@ import { spawnSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const GAME_URL = "file:///C:/Users/rjq51/Documents/dsh/common/fps-game/index.html";
+// Any local Three.js FPS page works. Default: a "fps-game" directory next to
+// this repo. Override with CU_GAME_FILE=<path to index.html>.
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const GAME_FILE = process.env.CU_GAME_FILE ?? path.resolve(REPO, "..", "fps-game", "index.html");
+if (!fs.existsSync(GAME_FILE)) {
+  console.error(
+    "game page not found: " + GAME_FILE + "\n" +
+    "set CU_GAME_FILE to a local Three.js FPS index.html (a copy of ./fps-game next to this repo also works)"
+  );
+  process.exit(2);
+}
+const GAME_URL = pathToFileURL(GAME_FILE).href;
 const TMP = path.join(os.tmpdir(), "cu-tests");
 fs.mkdirSync(TMP, { recursive: true });
 
