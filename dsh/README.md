@@ -52,7 +52,7 @@ plugin_manager action=install_bundle target=<PLUGIN_DIR>/dsh
 ```bash
 node tests/run-tests.mjs        # 15 项：屏幕/截图/OCR/剪贴板/窗口/UIA/鼠标/键盘
 node tests/v2-tests.mjs         # 10 项：守护进程、window_state、set_value、perform_action、select_text、paste、遮挡截图、Esc 中断
-node tests/approval-tests.mjs   # 9 项：审批门（per-app / session / never / 拒绝 / 失败关闭）
+node tests/approval-tests.mjs   # 12 项：审批门、并发探测和前台应用切换
 ```
 
 前两个套件跑在自建的 WinForms 夹具（`tests/fixture-window.ps1`）上：**绝不驱动、更不关闭用户自己打开的编辑器**——早期版本会杀掉所有 notepad 进程并把测试文本打进用户的文档，已彻底移除。

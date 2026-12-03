@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -367,10 +368,18 @@ export function resolveVlmConfig(profileName) {
   const pick = profileName || all.default_profile;
   let cfg = null;
   let profile = "default";
-  if (pick && profiles[pick]) {
+  if (profileName !== undefined && profileName !== null && typeof profileName !== "string") {
+    throw new Error("VLM profile must be a string");
+  }
+  if (pick && Object.hasOwn(profiles, pick)) {
     cfg = { ...profiles[pick] };
     profile = pick;
-  } else if (profiles.default) {
+  } else if (pick && (profileName || all.default_profile || Object.keys(profiles).length > 0)) {
+    const available = Object.keys(profiles);
+    throw new Error(
+      `Unknown VLM profile '${pick}'${available.length ? `. Configured profiles: ${available.join(", ")}` : ""}`,
+    );
+  } else if (Object.hasOwn(profiles, "default")) {
     cfg = { ...profiles.default };
   } else {
     cfg = { ...all };
@@ -386,7 +395,10 @@ export function resolveVlmConfig(profileName) {
 // Per-profile state files so switching backends does not cross-contaminate
 // pid/activity bookkeeping (default keeps legacy filenames).
 function stateFiles(cfg) {
-  const tag = cfg.profile === "default" ? "" : "-" + cfg.profile;
+  const profile = cfg.profile ?? "default";
+  const safeProfile = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(profile);
+  const profileTag = safeProfile ? profile : `~${createHash("sha256").update(profile).digest("hex")}`;
+  const tag = profile === "default" ? "" : `-${profileTag}`;
   return {
     pid: path.join(STATE_DIR, `vlm${tag}.pid`),
     activity: path.join(STATE_DIR, `vlm${tag}-activity`),

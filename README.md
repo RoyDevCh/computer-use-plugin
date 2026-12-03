@@ -322,7 +322,7 @@ MIT
 ```bash
 node tests/run-tests.mjs       # 15 项基础能力
 node tests/v2-tests.mjs        # 10 项 0.3 能力
-node tests/approval-tests.mjs  # 10 项审批门
+node tests/approval-tests.mjs  # 12 项审批门、应用探测和并发覆盖
 node tests/mcp-protocol-tests.mjs # MCP JSON-RPC 协议与通知行为
 node tests/vlm-lifecycle-tests.mjs # VLM profile 并发启动
 node tests/game-e2e.mjs        # 游戏端到端（需游戏页面可达，数分钟）
@@ -356,5 +356,5 @@ node tests/game-e2e.mjs        # 游戏端到端（需游戏页面可达，数�
 每次输入动作前用 `GetAsyncKeyState` 检查物理 Esc，按下则返回 `USER_INTERRUPT` 错误（带"停止本轮"的指令）；`key_up` 不检查，保证被按住的 Esc 永远能释放。
 
 **逐应用审批（DSH 侧）**
-`dsh/index.js`：`tools/pre-execute` 拦截 `mcp__computer-use__*` 的写工具，首次操作某应用时经 `ctx.approval` 询问"允许 Computer Use 操作 xxx？"，按会话+应用缓存；策略为 `never` 时按 `onNever` 处理（默认 `skip`）。9 项单测覆盖 per-app / session / never / 拒绝 / 服务异常失败关闭。
+`dsh/index.js`：`tools/pre-execute` 拦截 `mcp__computer-use__*` 的写工具，首次操作某应用时经 `ctx.approval` 询问"允许 Computer Use 操作 xxx？"，按会话+应用记录授权；应用探测只合并并发请求，每次新动作重新识别前台应用；策略为 `never` 时按 `onNever` 处理（默认 `skip`）。12 项单测覆盖 per-app / session / never / 拒绝 / 服务异常失败关闭、前台应用切换与并发探测。
 

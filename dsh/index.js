@@ -43,14 +43,29 @@ const MUTATING = new Set([
   "paste",
 ]);
 
-/** Foreground-app probes are cached this long, so a burst of actions costs one probe. */
-const APP_CACHE_MS = 10_000;
-
 const RESOLVE_SCRIPT = fileURLToPath(new URL("./resolve-app.ps1", import.meta.url));
 
 export const name = "computer-use-approval";
 
 export const inject = ["tools", "approval"];
+
+export function createAppResolver(probeApp) {
+  const pendingProbes = new Map();
+
+  return (hwnd) => {
+    const cacheKey = hwnd ? `hwnd:${hwnd}` : "foreground";
+    const pending = pendingProbes.get(cacheKey);
+    if (pending) return pending;
+
+    const probe = Promise.resolve()
+      .then(() => probeApp(hwnd))
+      .finally(() => {
+        if (pendingProbes.get(cacheKey) === probe) pendingProbes.delete(cacheKey);
+      });
+    pendingProbes.set(cacheKey, probe);
+    return probe;
+  };
+}
 
 export function apply(ctx, config) {
   const mode = pick(config?.mode, ["off", "session", "per-app"], "per-app");
@@ -62,34 +77,20 @@ export function apply(ctx, config) {
   const granted = new Map();
   /** Share one in-flight approval prompt between concurrent calls for the same grant. */
   const pendingApprovals = new Map();
-  /** probe cache: 'foreground' | `hwnd:<n>` -> { app, at } */
-  const appCache = new Map();
-
-  const resolveApp = (hwnd) => {
-    const cacheKey = hwnd ? `hwnd:${hwnd}` : "foreground";
-    const cached = appCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < APP_CACHE_MS) return Promise.resolve(cached.app);
-
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = (app) => {
-        if (settled) return;
-        settled = true;
-        appCache.set(cacheKey, { app, at: Date.now() });
-        resolve(app);
-      };
+  const resolveApp = createAppResolver((hwnd) =>
+    new Promise((resolve) => {
       try {
         execFile(
           "powershell",
           ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", RESOLVE_SCRIPT, String(hwnd ?? 0)],
           { timeout: 4000, windowsHide: true },
-          (error, stdout) => done(error ? "this app" : String(stdout).trim() || "this app"),
+          (error, stdout) => resolve(error ? "this app" : String(stdout).trim() || "this app"),
         );
       } catch {
-        done("this app");
+        resolve("this app");
       }
-    });
-  };
+    }),
+  );
 
   ctx.on("tools/pre-execute", async (exec, next) => {
     const toolName = String(exec?.name ?? "");

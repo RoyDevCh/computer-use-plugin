@@ -6,7 +6,7 @@
 //
 // Run: node tests/approval-tests.mjs
 
-import { apply } from "../dsh/index.js";
+import { apply, createAppResolver } from "../dsh/index.js";
 
 let pass = 0;
 let fail = 0;
@@ -114,6 +114,33 @@ await test("concurrent mutating calls share one pending approval", async () => {
 
   assert(decisions.every((decision) => decision.kind === "allow"), "both approved calls should proceed");
   assert(state.asked.length === 1, "concurrent calls should create one approval request");
+});
+
+await test("foreground app is re-probed after it may have changed", async () => {
+  let foregroundApp = "notepad";
+  let probes = 0;
+  const resolveApp = createAppResolver(async () => {
+    probes++;
+    return foregroundApp;
+  });
+
+  assert((await resolveApp(0)) === "notepad", "expected the initial foreground app");
+  foregroundApp = "chrome";
+  assert((await resolveApp(0)) === "chrome", "foreground app changes must be observed");
+  assert(probes === 2, `expected a fresh probe, got ${probes}`);
+});
+
+await test("concurrent app probes share one in-flight lookup", async () => {
+  let probes = 0;
+  const resolveApp = createAppResolver(async () => {
+    probes++;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return "notepad";
+  });
+
+  const apps = await Promise.all([resolveApp(0), resolveApp(0)]);
+  assert(apps.every((app) => app === "notepad"), "both calls should resolve the same app");
+  assert(probes === 1, `expected one shared probe, got ${probes}`);
 });
 
 await test("a rejected prompt denies the call", async () => {
