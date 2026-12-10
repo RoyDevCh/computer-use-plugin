@@ -22,7 +22,7 @@
 - `screen_info` — 多显示器虚拟屏幕布局、光标位置、前台窗口（`window_list` 现在也带 `screen` + `cursor`，多数场景不必再单独调它）
 
 **感知模式选择**：标准应用（资源管理器、设置、IDE、浏览器）优先 `get_ui_tree` → 纯文字场景用 `ocr_screen` → 混合界面用 `get_screen_elements` → 游戏/自绘 UI/需要视觉判断时才截屏给多模态模型。
-**定位器优先级**：`path` > `automation_id` > `name+type`（点击用 `click_element`）。
+**定位器优先级**：`automation_id` > `path` > `name+type`（点击用 `click_element`）。`path` 只在产生它的那次观察内稳定，控件增删后索引会漂移；**一次只传一个定位器**。
 **坐标说明**：进程已声明 DPI-aware，所有坐标（rect、鼠标、截图区域）统一为**物理像素**，混合 DPI 多显示器下不会偏移。
 
 ### 操作
@@ -344,7 +344,7 @@ node tests/game-e2e.mjs        # 游戏端到端（需游戏页面可达，数�
 - `paste`：写剪贴板 → Ctrl+V → 还原剪贴板（多行文本、回车即提交的编辑器）
 - `window_state`：一次调用返回窗口身份 + 控件树（+ 可选窗口截图），等价于 CUA 的 `get_window_state`
 
-控件查找逻辑抽成 `ResolveElement`（path > automation_id > name+type），`get_ui_element` 与新动作共用。
+控件查找逻辑抽成 `ResolveElement`（同时传入多个定位器时按 path > automation_id > name+type 解析），`get_ui_element` 与新动作共用；调用方应一次只传一个。
 
 **遮挡窗口截图**
 `screenshot` 新增 `hwnd`：`PrintWindow(PW_RENDERFULLCONTENT)` 优先，退化到屏幕拷贝；返回 `method`（printwindow/screen/none）与 `blank`（16×16 采样判断是否全同色）。`get_window_state` 级别的"逐窗口 + 弹层 zIndex"仍未实现——那需要 Windows.Graphics.Capture + D3D11 interop。

@@ -273,7 +273,8 @@ public static class ComputerUseNative
         return string.Join(",", names.ToArray());
     }
 
-    // Shared locator resolver: path (most stable) > automation_id > name/type.
+    // Shared locator resolver. Callers should pass ONE locator; when several are
+    // given the resolution order is path > automation_id > name/type.
     // Returns null when the locator matched nothing.
     static AutomationElement ResolveElement(IDictionary<string, object> args, out AutomationElement root, out long rootHwnd)
     {
