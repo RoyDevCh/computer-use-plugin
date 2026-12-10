@@ -13,13 +13,13 @@
 ## 功能
 
 ### 感知（结构化优先，按性价比排序）
-- `get_ui_tree` — **首选**：UI Automation 控件树（id/parent/**path 稳定索引**/name/type/rect/clickable），**默认自动剔除装饰节点**（无名称+不可点击+非容器），支持 `filter`、`summary`（高层紧凑结构）、`scope`、`max_walk`；返回 `stats`（walked/clickable/named）供判断；hash 差分（显式传上次 hash 可跳过未变化树）
+- `get_ui_tree` — **首选**：UI Automation 控件树（id/parent/**path 稳定索引**/automation_id/name/type/rect/clickable），**默认自动剔除装饰节点**（无名称+不可点击+非容器），支持 `filter`、`summary`（高层紧凑结构）、`scope`、`max_walk`；返回 `stats`（walked/clickable/named）供判断；hash 差分（显式传上次 hash 可跳过未变化树）。每个元素带**值与状态**（`value`/`editable`/`toggle_state`/`expanded`/`selected`）以及统一的 **`text`** 字段——有 ValuePattern 的控件给内容，其余给 `name`，读内容只需看这一个字段
 - `get_ui_element` — 按稳定定位器（path / automation_id / name+type）重新定位元素，返回最新坐标
 - `click_element` — **点击首选**：定位 → 刷新坐标 → 点击一步完成（支持 path/automation_id/name+type 定位器）
-- `get_screen_elements` — **融合感知**：UIA 树 + OCR 一次调用合并（空 Name 用 OCR 补全，未覆盖的 OCR 行单独返回 `ocr_only`）
-- `ocr_screen` — Windows 内置 OCR：屏幕/区域文字 + 坐标（零依赖，支持中文）
-- `screenshot` — 全屏/区域截屏（PNG），供多模态查看，仅在前两者不可用时使用
-- `screen_info` — 多显示器虚拟屏幕布局、光标位置、前台窗口
+- `get_screen_elements` — **融合感知**：UIA 树 + OCR 一次调用合并（空 Name 用 OCR 补全，未覆盖的 OCR 行单独返回 `ocr_only`）；可传 `lang` 指定 OCR 语言，返回 `ocr_language` 与 `coordinate_space`
+- `ocr_screen` — Windows 内置 OCR：屏幕/区域文字 + 坐标（零依赖，支持中文）；返回 `coordinate_space`（截屏区域为 `physical-pixels`，对图片文件做 OCR 则为 `image-pixels`）
+- `screenshot` — 全屏/区域/单窗口截屏（PNG），**图片直接作为 MCP image 内容块附在返回里**（长边超过 1568 先缩放，返回 `image.scale`），宿主支持图像时模型一步就能看到画面
+- `screen_info` — 多显示器虚拟屏幕布局、光标位置、前台窗口（`window_list` 现在也带 `screen` + `cursor`，多数场景不必再单独调它）
 
 **感知模式选择**：标准应用（资源管理器、设置、IDE、浏览器）优先 `get_ui_tree` → 纯文字场景用 `ocr_screen` → 混合界面用 `get_screen_elements` → 游戏/自绘 UI/需要视觉判断时才截屏给多模态模型。
 **定位器优先级**：`path` > `automation_id` > `name+type`（点击用 `click_element`）。
@@ -30,7 +30,7 @@
 - `key_type` — Unicode 安全键入（中文、emoji 均可）
 - `key_press` — 组合键（`ctrl+c`、`alt+tab`…）
 - `clipboard_read` / `clipboard_write` — 剪贴板读写
-- `window_list` / `window_activate` — 窗口枚举与激活
+- `window_list` / `window_activate` — 窗口枚举与激活；`window_list` 每行带 `hwnd`/`title`/`pid`/`process_name`/`rect`/`class`/`foreground`/`z_order`/`minimized`/`shell`/`overlay`/`cloaked`，并附 `screen` + `cursor`。**按 hwnd 或精确标题认窗口，不要按 pid**：一个进程可有多个窗口，UWP 应用（`class=ApplicationFrameWindow`）的 pid 属于 `ApplicationFrameHost`
 
 ## 架构
 
@@ -357,4 +357,44 @@ node tests/game-e2e.mjs        # 游戏端到端（需游戏页面可达，数�
 
 **逐应用审批（DSH 侧）**
 `dsh/index.js`：`tools/pre-execute` 拦截 `mcp__computer-use__*` 的写工具，首次操作某应用时经 `ctx.approval` 询问"允许 Computer Use 操作 xxx？"，按会话+应用缓存；策略为 `never` 时按 `onNever` 处理（默认 `skip`）。9 项单测覆盖 per-app / session / never / 拒绝 / 服务异常失败关闭。
+
+## 0.4：面向小模型的 DSH 适配
+
+DSH 实际跑的是 `deepseek-flash` 这类小而快的模型：工具面越宽、描述越绕，它选错工具的概率越高。这一版按"让小模型也能稳定用对"重做了一遍。
+
+**工具面裁剪（`COMPUTER_USE_PROFILE`）**
+
+DSH 侧在 `dsh/cordis.patch.yml` 里设 `env: { COMPUTER_USE_PROFILE: dsh }`，MCP server 据此少上架 5 个工具：`mouse_down` / `mouse_up` / `key_down` / `key_up`（按住不放容易把鼠标键或修饰键卡住，对小模型是真实故障模式）和 `screen_info`（独有字段已并进 `window_list`）。**被隐藏的工具直接调用仍然可用**，只是不出现在 `tools/list` 里；去掉这个 env 即恢复完整工具面。
+
+**VLM 工具按可用性上架（`COMPUTER_USE_VLM_TOOLS`）**
+
+`vlm_perceive` / `vlm_server` 只在默认 profile 的后端真能用时才上架：ollama 后端要求当前可达，llama.cpp 后端要求 server / 模型 / mmproj 文件都在。`auto`（默认）/ `always` / `never` 三档。此前无论能不能用都上架，模型一调就是等满启动超时再报错。
+
+**截图一步到位**
+
+`screenshot` / `window_state {screenshot:true}` 现在返回 `[text, image]`：PNG 以 MCP image 内容块附在结果里（长边 > 1568 先缩放，`image.scale` 给出比例）。DSH 的 mcp-client 会把它投影成持久附件进模型上下文；模型路由不支持图像时降级为一行文本提示，不会让调用失败。`COMPUTER_USE_INLINE_IMAGES=0` 可关闭，`COMPUTER_USE_INLINE_IMAGE_MAX_EDGE` 调阈值。**坐标仍然取 UIA 的 `rect`，不要从图上量。**
+
+**统一读回字段**
+
+每个元素新增 `text`：有 ValuePattern 的控件给内容，否则给 `name`。此前模型去读 `value`，在标签、按钮、计算器显示屏上拿到 undefined 就误判成"没读到"。`window_list` 新增 `process_name`。
+
+**OCR 坐标空间**
+
+`ocr_screen` / `get_screen_elements` 返回的词框此前是**图片内相对坐标**：区域截屏时既不能点，也让融合感知拿屏幕坐标的元素去比图片坐标的 OCR 行。现在统一换算回虚拟屏幕物理像素，并返回 `coordinate_space`（截屏区域为 `physical-pixels`，对图片文件做 OCR 为 `image-pixels`）。`get_screen_elements` 新增 `lang`，并返回实际使用的 `ocr_language`。
+
+**窗口抢占**
+
+后台常驻的驱动进程没有输入焦点，`SetForegroundWindow` 会被前台锁直接拒绝——此前 `window_activate` 对任何别的进程持有的窗口都返回 `foreground:false`，多应用操作直接卡死。现在 `TryActivate` 依次尝试：`SetForegroundWindow` + `AttachThreadInput` → `SwitchToThisWindow` → 合成 Alt 敲一下解锁 → UIA `SetFocus()`，每一步后都校验前台确实换过去了。
+
+**错误码**
+
+工具失败时文本以 `Error [CODE]: ` 开头（如 `Error [ELEMENT_NOT_FOUND]: …`），`structuredContent.code` 是同一个值。DSH 这类 harness 在 `isError` 时只保留文本、丢掉 structuredContent，所以**以文本前缀为准**，用 `/^Error \[([A-Z][A-Z0-9_]+)\]:/` 取码。
+
+**鼠标点击 fail-closed**
+
+`click_element` 与带 `hwnd` 的鼠标工具会先确认目标窗口确实在前台，否则返回 `FOREGROUND_FAILED` 且一个像素都不点——把输入打进别人的窗口是真实发生过的事故。
+
+**已知限制**
+
+WinUI3 的 MenuFlyout / 菜单栏浮出层常常对 UIA 完全不可见（弹窗自己的树可能是 `{walked:3, clickable:0}`），此时 `expanded:true` 只说明标志翻转、子项并不可枚举。Windows 内置 OCR 对小字号中文 UI 文本识别率很低（实测放大 2 倍也没有改善），所以"按名字点某个菜单项"没有可靠路径；可行的是键盘导航（方向键 + Enter），或用不带 `hwnd` 的整屏 `screenshot` 看到弹层后自行判断。
 

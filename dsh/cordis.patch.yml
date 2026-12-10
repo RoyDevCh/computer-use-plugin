@@ -26,6 +26,13 @@
           #   C:/Users/me/.dsh/mcp-servers/computer-use-plugin
           - '<PLUGIN_DIR>/mcp/server.mjs'
         cwd: '<PLUGIN_DIR>'
+        # Curated tool surface for the DSH model. It hides the hold primitives
+        # (mouse_down/up, key_down/up - a stuck button or modifier is a real
+        # failure mode for a small model) and screen_info, whose unique fields
+        # now ride along on window_list. Hidden tools still run when called.
+        # Drop this key to hand DSH the full surface.
+        env:
+          COMPUTER_USE_PROFILE: dsh
         # UIA walks on large apps, Windows OCR and a cold local-VLM run all take
         # longer than the bridge's 60 s default; 5 min keeps vlm_perceive usable.
         toolCallTimeoutMs: 300000

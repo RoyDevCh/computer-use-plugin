@@ -62,6 +62,17 @@ public static class ComputerUseNative
     [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int val, int size);
+    [DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr hdc, int index);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     // PW_RENDERFULLCONTENT (0x2) makes PrintWindow render GPU-composited windows
     // (Chrome, Electron, UWP) off-screen, which is what lets us capture a window
     // that another window occludes.
@@ -73,6 +84,11 @@ public static class ComputerUseNative
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    // Alt+Tab's own switch path. Unlike SetForegroundWindow it is not subject to
+    // the foreground lock, so a background driver with no recent input of its
+    // own can still take the foreground from another process's window.
+    [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, IntPtr dwExtraInfo);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     public delegate bool EnumProc(IntPtr h, IntPtr l);
 
@@ -330,7 +346,7 @@ public static class ComputerUseNative
         AutomationElement unusedRoot;
         var el = ResolveElement(args, out unusedRoot, out rootHwnd);
         if (el == null)
-            throw new Exception("element not found for " + purpose + " (locator priority: path > automation_id > name+type). Re-run get_ui_tree: the element indices may have changed.");
+            throw new Exception("element not found for " + purpose + " (locator: path / automation_id / name+type - pass ONE; automation_id is the most stable). Re-run get_ui_tree: the element indices may have changed.");
         return el;
     }
 
@@ -345,11 +361,27 @@ public static class ComputerUseNative
         object pattern;
         if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
             throw new Exception("element has no ValuePattern (supported: " + PatternNames(el) + "). Fall back to click_element + key_type.");
+        var vp = (ValuePattern)pattern;
+        bool readOnly = false;
+        try { readOnly = vp.Current.IsReadOnly; } catch { }
+        if (readOnly)
+            throw new Exception("element is read-only (ValuePattern.IsReadOnly). Focus it and use key_type or paste instead.");
 
-        ((ValuePattern)pattern).SetValue(value);
-        string readBack = "";
-        try { readBack = ((ValuePattern)pattern).Current.Value ?? ""; } catch { }
-        return new Dictionary<string, object>{{"hwnd", rootHwnd},{"value", readBack}};
+        vp.SetValue(value);
+        // Read the value back from the control: an echo of the request proves
+        // nothing, a readback does. matched=false means the app refused or
+        // rewrote the value and the caller must look at what actually landed.
+        string readBack = null;
+        bool readOk = false;
+        try { readBack = vp.Current.Value ?? ""; readOk = true; } catch { }
+        var res = new Dictionary<string, object>{
+            {"hwnd", rootHwnd},
+            {"value", readOk ? (object)readBack : null},
+            {"matched", readOk && readBack == value},
+            {"element", ElementIdentity(el)}
+        };
+        if (!readOk) res["note"] = "the value could not be read back from the control; treat this write as unverified";
+        return res;
     }
 
     static Dictionary<string, object> PerformAction(IDictionary<string, object> args)
@@ -404,7 +436,16 @@ public static class ComputerUseNative
             default:
                 throw new Exception("unknown action '" + action + "' (use invoke|expand|collapse|toggle|select|focus|scroll-up|scroll-down|scroll-left|scroll-right)");
         }
-        return new Dictionary<string, object>{{"hwnd", rootHwnd},{"action", action}};
+        // Give the app a moment to settle, then report the state the action
+        // produced, so the caller can verify without a second observation call.
+        Sleep(GetInt(args, "settle_ms", 150));
+        var state = new Dictionary<string, object>();
+        AddStateFields(el, state, null);
+        try { state["name"] = el.Current.Name ?? ""; } catch { }
+        AddTextField(state);
+        try { state["enabled"] = el.Current.IsEnabled; } catch { }
+        try { state["focused"] = el.Current.HasKeyboardFocus; } catch { }
+        return new Dictionary<string, object>{{"hwnd", rootHwnd},{"action", action},{"state", state}};
     }
 
     static Dictionary<string, object> SelectText(IDictionary<string, object> args)
@@ -433,7 +474,21 @@ public static class ComputerUseNative
         range.Select();
         string selected = "";
         try { selected = range.GetText(-1); } catch { }
-        return new Dictionary<string, object>{{"hwnd", rootHwnd},{"selected", selected}};
+        // Give the caller a second, independent way to check the selection:
+        // where it sits in the document, and what the document starts with.
+        string docText = "";
+        try { docText = tp.DocumentRange.GetText(100000) ?? ""; } catch { }
+        int offset = -1;
+        try { offset = docText.IndexOf(selected, StringComparison.Ordinal); } catch { }
+        return new Dictionary<string, object>{
+            {"hwnd", rootHwnd},
+            {"selected", selected},
+            {"offset", offset},
+            {"length", selected.Length},
+            {"document_length", docText.Length},
+            {"document_capped", docText.Length >= 100000},
+            {"document_preview", docText.Length > 400 ? docText.Substring(0, 400) : docText}
+        };
     }
 
     // Paste through the clipboard: one atomic insertion instead of N keystrokes,
@@ -503,11 +558,36 @@ public static class ComputerUseNative
         string path = GetStr(args, "path", null);
         if (string.IsNullOrEmpty(path)) path = Path.Combine(dir, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-win.png");
 
+        // Crop is window-relative (pixels from the window's top-left). Silently
+        // ignoring it used to hand back the whole window while reporting the
+        // requested size, which is worse than an error.
+        int cx = GetInt(args, "x", -1), cy = GetInt(args, "y", -1);
+        int cw = GetInt(args, "width", -1), ch = GetInt(args, "height", -1);
+        bool wantCrop = cx >= 0 || cy >= 0 || cw > 0 || ch > 0;
+        if (wantCrop)
+        {
+            if (cx < 0 || cy < 0 || cw <= 0 || ch <= 0)
+                throw new Exception("crop needs x, y, width and height (x/y >= 0, width/height > 0), all relative to the window's top-left; got x=" + cx + " y=" + cy + " width=" + cw + " height=" + ch);
+            if (cx + cw > w || cy + ch > hh)
+                throw new Exception("crop " + cw + "x" + ch + "+" + cx + "+" + cy + " exceeds the window size " + w + "x" + hh + " (crop is relative to the window, not the screen)");
+        }
+
+        // A DPI-unaware window paints at 96 DPI while its rect is in physical
+        // pixels, so PrintWindow output is SMALLER than the window rect (at 150%
+        // scaling the content lands in the top-left 2/3 and the rest is black).
+        // A crop asked for in physical pixels would then silently hit the wrong
+        // area, so capture in the bitmap's own space and convert the crop.
+        double scale = WindowBitmapScale(h);
+        int bw = Math.Max(1, (int)Math.Round(w * scale));
+        int bh = Math.Max(1, (int)Math.Round(hh * scale));
+
         bool printed = false;
         bool blank = true;
         string method = "printwindow";
-        using (var bmp = new Bitmap(w, hh))
+        Bitmap bmp = null;
+        try
         {
+            bmp = new Bitmap(bw, bh);
             using (var g = Graphics.FromImage(bmp))
             {
                 IntPtr hdc = g.GetHdc();
@@ -515,25 +595,65 @@ public static class ComputerUseNative
                 finally { g.ReleaseHdc(hdc); }
             }
             blank = LooksBlank(bmp);
-            if (!printed || blank)
-            {
-                try
-                {
-                    using (var g2 = Graphics.FromImage(bmp))
-                        g2.CopyFromScreen(rc.Left, rc.Top, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
-                    method = "screen";
-                    blank = LooksBlank(bmp);
-                }
-                catch { method = "none"; }
-            }
-            bmp.Save(path, ImageFormat.Png);
         }
+        catch { printed = false; blank = true; }
 
-        return new Dictionary<string, object>{
-            {"path", path},{"width", w},{"height", hh},{"hwnd", hwndL},
-            {"method", method},{"blank", blank},
-            {"title", GetWindowTitle(h)}
+        if (!printed || blank)
+        {
+            // A screen copy is always in physical pixels.
+            try
+            {
+                if (bmp != null) { bmp.Dispose(); bmp = null; }
+                bmp = new Bitmap(w, hh);
+                using (var g2 = Graphics.FromImage(bmp))
+                    g2.CopyFromScreen(rc.Left, rc.Top, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
+                method = "screen";
+                scale = 1.0;
+                blank = LooksBlank(bmp);
+            }
+            catch { method = "none"; }
+        }
+        if (bmp == null) bmp = new Bitmap(Math.Max(1, bw), Math.Max(1, bh));
+
+        int outW, outH;
+        try
+        {
+            if (wantCrop)
+            {
+                int bx = (int)Math.Round(cx * scale), by = (int)Math.Round(cy * scale);
+                int bcw = (int)Math.Round(cw * scale), bch = (int)Math.Round(ch * scale);
+                if (bx < 0) bx = 0;
+                if (by < 0) by = 0;
+                if (bcw < 1) bcw = 1;
+                if (bch < 1) bch = 1;
+                if (bx >= bmp.Width || by >= bmp.Height) throw new Exception("crop falls outside the captured window");
+                if (bx + bcw > bmp.Width) bcw = bmp.Width - bx;
+                if (by + bch > bmp.Height) bch = bmp.Height - by;
+                using (var cropped = bmp.Clone(new Rectangle(bx, by, bcw, bch), bmp.PixelFormat))
+                {
+                    cropped.Save(path, ImageFormat.Png);
+                    blank = LooksBlank(cropped);
+                }
+                outW = bcw; outH = bch;
+            }
+            else
+            {
+                bmp.Save(path, ImageFormat.Png);
+                outW = bmp.Width; outH = bmp.Height;
+            }
+        }
+        finally { bmp.Dispose(); }
+
+        var shot = new Dictionary<string, object>{
+            {"path", path},{"width", outW},{"height", outH},
+            {"window_width", w},{"window_height", hh},
+            {"hwnd", hwndL},{"method", method},{"blank", blank},
+            {"title", GetWindowTitle(h)},
+            {"dpi_scale", Math.Round(scale, 4)}
         };
+        if (wantCrop)
+            shot["crop"] = new Dictionary<string, object>{{"x", cx},{"y", cy},{"width", cw},{"height", ch},{"relative_to", "window"},{"coordinate_space", "physical-pixels"}};
+        return shot;
     }
 
     static Dictionary<string, object> Screenshot(IDictionary<string, object> args)
@@ -560,6 +680,47 @@ public static class ComputerUseNative
             if (string.IsNullOrEmpty(path)) path = Path.Combine(dir, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".png");
             bmp.Save(path, ImageFormat.Png);
             return new Dictionary<string, object>{{"path", path},{"width", w},{"height", h}};
+        }
+    }
+
+    // Downscale a saved PNG so an inline image block stays affordable for the
+    // model. The full-resolution file is never touched: coordinates come from
+    // the UIA rect, not from the image, and a caller that needs real pixels can
+    // crop a region instead. scale is reported so image pixels can be mapped
+    // back to screen pixels when the model does read coordinates off the image.
+    static Dictionary<string, object> ImageResize(IDictionary<string, object> args)
+    {
+        string path = GetStr(args, "path", null);
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) throw new Exception("image not found: " + path);
+        int maxW = GetInt(args, "max_width", 0);
+        int maxH = GetInt(args, "max_height", 0);
+        using (var src = new Bitmap(path))
+        {
+            double s = 1.0;
+            if (maxW > 0 && src.Width > maxW) s = Math.Min(s, (double)maxW / src.Width);
+            if (maxH > 0 && src.Height > maxH) s = Math.Min(s, (double)maxH / src.Height);
+            int nw = Math.Max(1, (int)Math.Round(src.Width * s));
+            int nh = Math.Max(1, (int)Math.Round(src.Height * s));
+            string outPath = path;
+            if (s < 0.999)
+            {
+                outPath = GetStr(args, "out_path", null);
+                if (string.IsNullOrEmpty(outPath))
+                    outPath = Path.Combine(Path.GetTempPath(), "cu-inline-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".png");
+                using (var dst = new Bitmap(nw, nh))
+                using (var g = Graphics.FromImage(dst))
+                {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    g.DrawImage(src, new Rectangle(0, 0, nw, nh));
+                    dst.Save(outPath, ImageFormat.Png);
+                }
+            }
+            return new Dictionary<string, object>{
+                {"path", outPath}, {"width", nw}, {"height", nh},
+                {"scale", Math.Round(s, 4)},
+                {"source_width", src.Width}, {"source_height", src.Height}
+            };
         }
     }
 
@@ -818,26 +979,77 @@ public static class ComputerUseNative
         return new Dictionary<string, object>{{"ok", true},{"chars", (text ?? "").Length}};
     }
 
-    static Dictionary<string, object> WindowList()
+    static Dictionary<string, object> WindowList(IDictionary<string, object> args)
     {
+        // Minimized windows are visible to Win32 but cannot be seen or driven,
+        // and they report a bogus off-screen rect, so they are dropped unless
+        // asked for. Every row carries class/foreground/z_order so a caller can
+        // tell a real app window from a shell surface without guessing.
+        bool includeMinimized = GetBool(args, "include_minimized", false);
+        bool includeShell = GetBool(args, "include_shell", false);
+        IntPtr fg = GetForegroundWindow();
+        var vs = SystemInformation.VirtualScreen;
         var windows = new List<object>();
+        int seen = 0; // true z position among top-level windows, filtered or not
         EnumWindows(delegate (IntPtr h, IntPtr l)
         {
             if (!IsWindowVisible(h)) return true;
             string title = GetWindowTitle(h);
             if (string.IsNullOrEmpty(title)) return true;
+            bool iconic = false;
+            try { iconic = IsIconic(h); } catch { }
             RECT r;
             GetWindowRect(h, out r);
-            if (r.Right - r.Left <= 0 || r.Bottom - r.Top <= 0) return true;
+            int rw = r.Right - r.Left, rh = r.Bottom - r.Top;
+            if (!iconic && (rw <= 0 || rh <= 0)) return true;
+            int z = seen++;
+
+            string cls = GetWindowClass(h);
+            int ex = 0;
+            try { ex = GetWindowLong(h, -20); } catch { }
+            // A DWM-cloaked window is invisible to the user (suspended UWP app,
+            // Click to Do overlay) yet still reports a full-screen rect and can
+            // sit at z-order 0, so it must not show up as a drivable window.
+            int cloak = 0;
+            try { if (DwmGetWindowAttribute(h, 14, out cloak, 4) != 0) cloak = 0; } catch { cloak = 0; }
+            bool cloaked = cloak != 0;
+            if (cloaked && !includeShell) return true;
+            // WS_EX_TRANSPARENT: clicks pass straight through, so this is an
+            // overlay (Windows "Click to Do" and friends), not an app to drive.
+            bool overlay = !iconic && (ex & 0x20) != 0 && rw >= vs.Width * 0.95 && rh >= vs.Height * 0.95;
+            bool shell = SHELL_CLASSES.Contains(cls);
+            if (iconic && !includeMinimized) return true;
+            if ((shell || overlay) && !includeShell) return true;
+
             uint pid;
             GetWindowThreadProcessId(h, out pid);
+            // pid alone is not enough to identify an app: one process can own
+            // several windows, and a UWP app (class ApplicationFrameWindow) is
+            // owned by ApplicationFrameHost, not by the app itself.
+            string procName = "";
+            try { using (var pr = System.Diagnostics.Process.GetProcessById((int)pid)) { procName = pr.ProcessName; } } catch { }
             windows.Add(new Dictionary<string, object>{
-                {"hwnd", h.ToInt64()}, {"title", title}, {"pid", pid},
-                {"rect", new Dictionary<string, object>{{"x",r.Left},{"y",r.Top},{"width",r.Right-r.Left},{"height",r.Bottom-r.Top}}}
+                {"hwnd", h.ToInt64()}, {"title", title}, {"pid", pid}, {"process_name", procName},
+                {"rect", new Dictionary<string, object>{{"x",r.Left},{"y",r.Top},{"width",rw},{"height",rh}}},
+                {"minimized", iconic},
+                {"foreground", fg == h},
+                {"z_order", z},
+                {"class", cls},
+                {"shell", shell},
+                {"overlay", overlay},
+                {"cloaked", cloaked}
             });
             return windows.Count < 100;
         }, IntPtr.Zero);
-        return new Dictionary<string, object>{{"windows", windows}};
+        POINT cur; GetCursorPos(out cur);
+        // screen + cursor ride along here so ONE call answers "where am I and
+        // what can I drive". screen_info still exists for callers that want it,
+        // but a small model no longer needs a second tool just for the layout.
+        return new Dictionary<string, object>{
+            {"windows", windows},
+            {"screen", new Dictionary<string, object>{{"x", vs.X},{"y", vs.Y},{"width", vs.Width},{"height", vs.Height}}},
+            {"cursor", new Dictionary<string, object>{{"x", cur.X},{"y", cur.Y}}}
+        };
     }
 
     // SetForegroundWindow is subject to the Windows foreground lock: a process
@@ -860,6 +1072,50 @@ public static class ComputerUseNative
             if (attached) AttachThreadInput(myThread, fgThread, false);
             Sleep(retryMs);
             becameForeground = GetForegroundWindow() == target;
+        }
+        if (!becameForeground)
+        {
+            // The foreground lock refuses SetForegroundWindow outright for a
+            // process that owns no recent input, which is exactly what this
+            // driver is: a long-lived background daemon. Without this fallback
+            // the plugin could not pre-empt an ordinary window that another
+            // process had already brought to the front.
+            try { SwitchToThisWindow(target, true); } catch { }
+            Sleep(retryMs);
+            becameForeground = GetForegroundWindow() == target;
+        }
+        if (!becameForeground)
+        {
+            // Tapping Alt releases the foreground lock: Windows hands
+            // SetForegroundWindow to a process that has just injected input,
+            // which is the one thing this background daemon never does on its
+            // own. Alt alone activates no command in the window it goes to.
+            try
+            {
+                keybd_event(0x12, 0, 0, IntPtr.Zero);
+                keybd_event(0x12, 0, 2, IntPtr.Zero);
+                Sleep(40);
+                SetForegroundWindow(target);
+                Sleep(retryMs);
+                becameForeground = GetForegroundWindow() == target;
+            }
+            catch { }
+        }
+        if (!becameForeground)
+        {
+            // Last resort: UI Automation's own focus call, which does not go
+            // through the foreground lock at all.
+            try
+            {
+                var focusEl = AutomationElement.FromHandle(target);
+                if (focusEl != null)
+                {
+                    focusEl.SetFocus();
+                    Sleep(retryMs);
+                    becameForeground = GetForegroundWindow() == target;
+                }
+            }
+            catch { }
         }
         return becameForeground;
     }
@@ -944,6 +1200,186 @@ public static class ComputerUseNative
         return false;
     }
 
+    // ------------------------------------------------ element state probes
+    // An agent cannot verify an action it cannot read back. Every element that
+    // exposes a value or a state pattern reports it here, so "did the text
+    // land?" and "is the box checked?" are answered by the tree, not by a
+    // screenshot. Password fields are never surfaced to the model.
+    const int VALUE_CAP = 200;
+
+    static string GetWindowClass(IntPtr h)
+    {
+        var sb = new StringBuilder(256);
+        try { GetClassName(h, sb, sb.Capacity); } catch { }
+        return sb.ToString();
+    }
+
+    // Bitmap pixels per physical pixel of the window rect, for PrintWindow.
+    // 1.0 for a DPI-aware window; 96/monitorDpi for an unaware one.
+    static double WindowBitmapScale(IntPtr h)
+    {
+        try
+        {
+            uint winDpi = GetDpiForWindow(h);
+            if (winDpi == 0) return 1.0;
+            uint monX = 0, monY = 0;
+            IntPtr mon = MonitorFromWindow(h, 2);
+            if (mon == IntPtr.Zero || GetDpiForMonitor(mon, 0, out monX, out monY) != 0 || monX == 0)
+            {
+                IntPtr hdc = GetDC(IntPtr.Zero);
+                int caps = hdc != IntPtr.Zero ? GetDeviceCaps(hdc, 88) : 96;
+                if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
+                monX = (uint)(caps > 0 ? caps : 96);
+            }
+            double scale = winDpi / (double)monX;
+            if (scale < 0.25 || scale > 4.0) return 1.0;
+            return scale;
+        }
+        catch { return 1.0; }
+    }
+
+    static readonly HashSet<string> SHELL_CLASSES = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "DV2ControlHost", "SysShadow", "tooltips_class32", "TaskListThumbnailWnd", "ForegroundStaging"
+    };
+
+    static Dictionary<string, object> ElementIdentity(AutomationElement el)
+    {
+        var d = new Dictionary<string, object>();
+        try { d["name"] = el.Current.Name ?? ""; } catch { }
+        try { d["type"] = UiTypeName(el); } catch { }
+        try { d["automation_id"] = el.Current.AutomationId ?? ""; } catch { }
+        try
+        {
+            var r = el.Current.BoundingRectangle;
+            d["rect"] = new object[] { (int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom };
+        }
+        catch { }
+        return d;
+    }
+
+    // Adds value/toggle/expand/selection state to `entry`. When `sig` is not
+    // null the same facts are appended to the tree signature, so a value or
+    // state change always changes the hash (a diff that ignores them reports
+    // "unchanged" right after a successful write).
+    static void AddStateFields(AutomationElement el, Dictionary<string, object> entry, StringBuilder sig)
+    {
+        object p;
+        try
+        {
+            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out p))
+            {
+                var vp = (ValuePattern)p;
+                bool readOnly = false;
+                try { readOnly = vp.Current.IsReadOnly; } catch { }
+                entry["editable"] = !readOnly;
+                bool isPassword = false;
+                try { isPassword = el.Current.IsPassword; } catch { }
+                if (isPassword)
+                {
+                    entry["password"] = true;
+                }
+                else
+                {
+                    string v = null;
+                    try { v = vp.Current.Value ?? ""; } catch { }
+                    if (v != null)
+                    {
+                        bool truncated = v.Length > VALUE_CAP;
+                        string shown = truncated ? v.Substring(0, VALUE_CAP) : v;
+                        entry["value"] = shown;
+                        if (truncated) entry["value_truncated"] = true;
+                        if (sig != null) sig.Append("|v=").Append(shown);
+                    }
+                }
+            }
+        }
+        catch { }
+        try
+        {
+            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out p))
+            {
+                string st = "Unknown";
+                try { st = ((TogglePattern)p).Current.ToggleState.ToString(); } catch { }
+                entry["toggle_state"] = st;
+                if (sig != null) sig.Append("|t=").Append(st);
+            }
+        }
+        catch { }
+        try
+        {
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out p))
+            {
+                string st = "Unknown";
+                try { st = ((ExpandCollapsePattern)p).Current.ExpandCollapseState.ToString(); } catch { }
+                entry["expanded"] = st == "Expanded";
+                if (sig != null) sig.Append("|e=").Append(st);
+            }
+        }
+        catch { }
+        try
+        {
+            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p))
+            {
+                bool sel = false;
+                try { sel = ((SelectionItemPattern)p).Current.IsSelected; } catch { }
+                entry["selected"] = sel;
+                if (sig != null) sig.Append("|s=").Append(sel);
+            }
+        }
+        catch { }
+        try
+        {
+            if (el.TryGetCurrentPattern(TextPattern.Pattern, out p))
+            {
+                // Makes select_text verifiable: the tree can report whether a
+                // selection exists and what it holds, without the clipboard.
+                var ranges = ((TextPattern)p).GetSelection();
+                bool has = ranges != null && ranges.Length > 0;
+                entry["has_selection"] = has;
+                string selText = "";
+                if (has) { try { selText = ranges[0].GetText(VALUE_CAP) ?? ""; } catch { } }
+                if (has) entry["selection_text"] = selText;
+                if (sig != null) sig.Append("|sel=").Append(has).Append(':').Append(selText);
+            }
+        }
+        catch { }
+        AddTextField(entry);
+    }
+
+    // One field to read for "what does this element show": the ValuePattern
+    // content when the element has one, otherwise the UIA name. Without it a
+    // small model reads `value`, gets undefined on a Label or a Calculator
+    // display, and wrongly concludes the read failed - the real-app run did
+    // exactly that. A password field has no `value`, so `text` stays its name.
+    static void AddTextField(Dictionary<string, object> entry)
+    {
+        object v;
+        if (entry.TryGetValue("value", out v)) { entry["text"] = v; return; }
+        object n;
+        entry["text"] = entry.TryGetValue("name", out n) ? n : "";
+    }
+
+    // Stable machine-readable codes: an agent should branch on these instead
+    // of matching error prose.
+    static string ClassifyError(string m)
+    {
+        if (string.IsNullOrEmpty(m)) return "FAILED";
+        if (m.StartsWith("USER_INTERRUPT")) return "USER_INTERRUPT";
+        if (m.Contains("element not found")) return "ELEMENT_NOT_FOUND";
+        if (m.Contains("read-only")) return "READ_ONLY";
+        if (m.Contains("has no ") && m.Contains("Pattern")) return "PATTERN_UNSUPPORTED";
+        if (m.Contains("exceeds the window size") || m.Contains("crop needs")) return "CROP_OUT_OF_BOUNDS";
+        if (m.Contains("crop falls outside")) return "CROP_OUT_OF_BOUNDS";
+        if (m.Contains("window not found")) return "WINDOW_NOT_FOUND";
+        if (m.Contains("could not be brought to the foreground")) return "FOREGROUND_FAILED";
+        if (m.Contains("text not found in the element")) return "TEXT_NOT_FOUND";
+        if (m.Contains("no visible rect")) return "WINDOW_NOT_VISIBLE";
+        if (m.Contains("Unknown key") || m.Contains("Unknown action")) return "INVALID_ARGUMENT";
+        return "FAILED";
+    }
+
     static Dictionary<string, object> GetUiTree(IDictionary<string, object> args)
     {
         AutomationElement root;
@@ -963,6 +1399,7 @@ public static class ComputerUseNative
         int maxElements = GetInt(args, "max_elements", 150);
         int maxWalk = GetInt(args, "max_walk", 3000);
         bool withIds = GetBool(args, "include_ids", false);
+        bool withValues = GetBool(args, "include_values", true);
         bool summary = GetBool(args, "summary", false);
         string wantHash = GetStr(args, "hash", "");
 
@@ -1024,7 +1461,8 @@ public static class ComputerUseNative
                 enabled = el.Current.IsEnabled;
                 offscreen = el.Current.IsOffscreen;
                 clickable = UiClickable(el);
-                if (withIds) { aid = el.Current.AutomationId ?? ""; cls = el.Current.ClassName ?? ""; }
+                aid = el.Current.AutomationId ?? "";
+                if (withIds) { cls = el.Current.ClassName ?? ""; }
             }
             catch { }
 
@@ -1060,7 +1498,9 @@ public static class ComputerUseNative
                 entry["rect"] = new object[] { l, t, r, b };
                 entry["enabled"] = enabled;
                 entry["clickable"] = clickable;
-                if (withIds) { entry["automation_id"] = aid; entry["class"] = cls; }
+                if (aid.Length > 0) entry["automation_id"] = aid;
+                if (withIds) entry["class"] = cls;
+                if (withValues) AddStateFields(el, entry, sig);
                 elements.Add(entry);
 
                 sig.Append(myId).Append('|').Append(parentId).Append('|').Append(myPath).Append('|')
@@ -1097,7 +1537,11 @@ public static class ComputerUseNative
         res["root_hwnd"] = rootHwnd;
         res["count"] = elements.Count;
         res["stats"] = new Dictionary<string, object>{{"walked", walked},{"clickable", clickedCount},{"named", namedCount}};
-        if (unchanged) res["elements"] = new List<object>();
+        if (unchanged)
+        {
+            res["elements"] = new List<object>();
+            res["note"] = "tree unchanged since the hash you passed: elements omitted to save tokens. count/stats/root_hwnd still describe the CURRENT tree, so an empty elements array here does not mean the window has no controls.";
+        }
         else res["elements"] = elements;
         return res;
     }
@@ -1157,6 +1601,7 @@ public static class ComputerUseNative
             var segs = new List<int>();
             if (FindIndexPath(root, target, segs)) res["path"] = "0." + string.Join(".", segs);
         }
+        AddStateFields(target, res, null);
         return res;
     }
 
@@ -1190,7 +1635,7 @@ public static class ComputerUseNative
                 case "key_up": result = KeyDownUp(pargs, false); break;
                 case "clipboard_read": result = ClipboardRead(); break;
                 case "clipboard_write": result = ClipboardWrite(pargs); break;
-                case "window_list": result = WindowList(); break;
+                case "window_list": result = WindowList(pargs); break;
                 case "window_activate": result = WindowActivate(pargs); break;
                 case "get_ui_tree": result = GetUiTree(pargs); break;
                 case "get_ui_element": result = GetUiElement(pargs); break;
@@ -1199,6 +1644,7 @@ public static class ComputerUseNative
                 case "select_text": result = SelectText(pargs); break;
                 case "paste": result = PasteText(pargs); break;
                 case "screenshot_window": result = ScreenshotWindow(pargs); break;
+                case "image_resize": result = ImageResize(pargs); break;
                 default: throw new Exception("Unknown action: " + action);
             }
             var full = new Dictionary<string, object>{{"ok", true},{"action", action},{"data", result}};
@@ -1206,8 +1652,7 @@ public static class ComputerUseNative
         }
         catch (Exception ex)
         {
-            var full = new Dictionary<string, object>{{"ok", false},{"action", action},{"error", ex.Message}};
-            if (ex.Message != null && ex.Message.StartsWith("USER_INTERRUPT")) full["code"] = "USER_INTERRUPT";
+            var full = new Dictionary<string, object>{{"ok", false},{"action", action},{"error", ex.Message},{"code", ClassifyError(ex.Message)}};
             return ser.Serialize(full);
         }
     }
@@ -1285,14 +1730,16 @@ function Invoke-WinOcr {
 
 function Invoke-ScreenOcr($a) {
     $path = $null
-    if ($a -and $a.path) { $path = $a.path }
+    $fromFile = $false
+    if ($a -and $a.path) { $path = $a.path; $fromFile = $true }
     $temp = $false
+    $originX = 0; $originY = 0
     if (-not $path) {
         $path = Join-Path $env:TEMP ("cu-ocr-" + [guid]::NewGuid().ToString("N") + ".png")
         $shotArgs = @{ path = $path }
         if ($a) {
-            if ($a.x -ne $null) { $shotArgs.x = [int]$a.x }
-            if ($a.y -ne $null) { $shotArgs.y = [int]$a.y }
+            if ($a.x -ne $null) { $shotArgs.x = [int]$a.x; $originX = [int]$a.x }
+            if ($a.y -ne $null) { $shotArgs.y = [int]$a.y; $originY = [int]$a.y }
             if ($a.width -ne $null) { $shotArgs.width = [int]$a.width }
             if ($a.height -ne $null) { $shotArgs.height = [int]$a.height }
         }
@@ -1304,7 +1751,22 @@ function Invoke-ScreenOcr($a) {
     try {
         $lang = $null
         if ($a) { $lang = $a.lang }
-        return (Invoke-WinOcr -imagePath $path -lang $lang)
+        $res = Invoke-WinOcr -imagePath $path -lang $lang
+        # The OCR engine reports word boxes relative to the IMAGE it was handed,
+        # so a region capture used to return coordinates that match nothing on
+        # screen - unusable for clicking, and wrong inside get_screen_elements,
+        # which compares them against screen-space element rects. Shift them
+        # back to virtual-screen pixels and say which space the caller got.
+        if ($originX -ne 0 -or $originY -ne 0) {
+            foreach ($line in $res.lines) {
+                foreach ($w in $line.words) {
+                    $w.x = [int]$w.x + $originX
+                    $w.y = [int]$w.y + $originY
+                }
+            }
+        }
+        $res['coordinate_space'] = if ($fromFile) { 'image-pixels' } else { 'physical-pixels' }
+        return $res
     }
     finally {
         if ($temp) { Remove-Item $path -ErrorAction SilentlyContinue }
@@ -1350,6 +1812,10 @@ function Invoke-ScreenElements($a) {
             $ocrArgs.width = [int]$er[2] - [int]$er[0]; $ocrArgs.height = [int]$er[3] - [int]$er[1]
         }
     }
+    # Let the caller pin the OCR language: the default engine follows the user
+    # profile, which on an English-first profile mangles Chinese UI text badly
+    # enough that the fused names become useless.
+    if ($a -and $a.lang) { $ocrArgs.lang = [string]$a.lang }
     $ocr = Invoke-ScreenOcr $ocrArgs
     if (-not $ocr.ok) { $ocr = @{ ok = $false; lines = @() } }
 
@@ -1369,12 +1835,18 @@ function Invoke-ScreenElements($a) {
             $area = [Math]::Max(1, ([int]$er[2] - [int]$er[0]) * ([int]$er[3] - [int]$er[1]))
             if (($bestOverlap / $area) -gt 0.3) { $name = [string]$best.text }
         }
-        $elements += ,@{
+        $row = @{
             id = $e.id; parent = $e.parent; path = $e.path
             name = $name; type = $e.type; rect = $e.rect
             enabled = $e.enabled; clickable = $e.clickable
             automation_id = $e.automation_id; class = $e.class
         }
+        # Carry the value/state fields through, so fused perception can verify an
+        # action just like get_ui_tree can.
+        foreach ($k in @('value', 'value_truncated', 'editable', 'password', 'toggle_state', 'expanded', 'selected')) {
+            if ($e.PSObject.Properties.Name -contains $k) { $row[$k] = $e.$k }
+        }
+        $elements += ,$row
     }
 
     # 4. OCR lines not covered by any element (e.g. custom-painted text)
@@ -1396,6 +1868,12 @@ function Invoke-ScreenElements($a) {
         window = @{ hwnd = $tree.data.root_hwnd; hash = $tree.data.hash; title = $tree.data.elements[0].name }
         elements = $elements
         ocr_only = $ocrOnly
+        # Which OCR engine actually ran, so a caller that sees mangled text can
+        # retry with an explicit lang instead of guessing.
+        ocr_language = $ocr.language
+        # Both arrays are in the same space as get_ui_tree rects, so an ocr_only
+        # line can be clicked by its rect centre without any conversion.
+        coordinate_space = 'physical-pixels'
     }
 }
 

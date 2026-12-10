@@ -213,17 +213,36 @@ export async function runTool(name, args = {}) {
     if (args.hwnd !== undefined) {
       await runAction("window_activate", { hwnd: args.hwnd });
     }
-    const loc = await runAction("get_ui_element", {
+    const locator = {
       hwnd: args.hwnd,
       path: args.path,
       automation_id: args.automation_id,
       name: args.name,
       type: args.type,
-    });
+    };
+    const loc = await runAction("get_ui_element", locator);
     if (!loc.found) {
-      throw new Error(
-        `Element not found (path=${args.path ?? "-"} automation_id=${args.automation_id ?? "-"} name=${args.name ?? "-"}). Suggestions: re-run get_ui_tree (UI may have changed), try a different locator (path > automation_id > name+type), or fall back to ocr_screen/screenshot.`
+      const error = new Error(
+        `Element not found (path=${args.path ?? "-"} automation_id=${args.automation_id ?? "-"} name=${args.name ?? "-"}). Suggestions: re-run get_ui_tree (UI may have changed), try a different locator (automation_id > path > name+type), or fall back to ocr_screen/screenshot.`
       );
+      error.code = "ELEMENT_NOT_FOUND";
+      throw error;
+    }
+    // Fail closed: a pixel click lands wherever the point resolves, so confirm
+    // the element's own window really is in front before sending it. Clicking
+    // "through" to whatever covers the target is how text and clicks end up in
+    // a human's unrelated window.
+    const info = await runAction("screen_info", {});
+    const fgHwnd = Number(info?.foreground_window?.hwnd ?? 0);
+    const targetHwnd = Number(loc.root_hwnd ?? args.hwnd ?? 0);
+    if (targetHwnd && fgHwnd && targetHwnd !== fgHwnd) {
+      const error = new Error(
+        `The element lives in window hwnd=${targetHwnd}, but the foreground window is hwnd=${fgHwnd}, so the click was NOT sent (it would have landed on the window in front). ` +
+          `A foreground window with a higher integrity level (elevated or protected) cannot be preempted. ` +
+          `Use perform_action {action:"invoke"} on the same locator instead - UI Automation works on occluded windows.`
+      );
+      error.code = "FOREGROUND_FAILED";
+      throw error;
     }
     const [l, t, r, b] = loc.rect;
     const cx = Math.round((l + r) / 2);
@@ -234,7 +253,24 @@ export async function runTool(name, args = {}) {
       button: args.button ?? "left",
       clicks: args.clicks ?? 1,
     });
-    return { located: loc, clicked: click };
+    // Re-read the clicked element so the caller sees what the click did to it
+    // (a toggle flips, a button renames itself). Effects on OTHER elements
+    // still need a fresh observation.
+    let after = null;
+    try {
+      const again = await runAction("get_ui_element", locator);
+      if (again && again.found) {
+        after = {
+          name: again.name,
+          value: again.value,
+          toggle_state: again.toggle_state,
+          expanded: again.expanded,
+          selected: again.selected,
+          has_selection: again.has_selection,
+        };
+      }
+    } catch {}
+    return { located: loc, clicked: click, after };
   }
   if (name === "screenshot" && args.hwnd !== undefined) {
     const rest = { ...args };
@@ -254,7 +290,11 @@ export async function runTool(name, args = {}) {
     if (hwnd !== undefined) {
       const wins = await runAction("window_list", {});
       const found = (wins.windows ?? []).find((w) => Number(w.hwnd) === hwnd);
-      if (!found) throw new Error(`window hwnd=${hwnd} not found; call window_list for current windows`);
+      if (!found) {
+        const error = new Error(`window hwnd=${hwnd} not found; call window_list for current windows`);
+        error.code = "WINDOW_NOT_FOUND";
+        throw error;
+      }
       title = found.title;
     } else {
       const info = await runAction("screen_info", {});
@@ -332,7 +372,18 @@ export async function runTool(name, args = {}) {
     throw new Error(`Unknown vlm_server action: ${action} (use status|start|stop)`);
   }
   if (MOUSE_TOOLS_WITH_HWND.has(name) && args.hwnd !== undefined) {
-    await runAction("window_activate", { hwnd: args.hwnd });
+    const activation = await runAction("window_activate", { hwnd: args.hwnd });
+    // Same fail-closed rule as click_element: never send input to a window that
+    // could not be brought to the front.
+    if (activation && activation.foreground === false) {
+      const error = new Error(
+        `window hwnd=${args.hwnd} could not be brought to the foreground, so ${name} was NOT sent (it would have landed on the window in front). ` +
+          `A foreground window with a higher integrity level (elevated or protected) cannot be preempted. ` +
+          `Close or minimize what is in front, or use a UI Automation action (perform_action / set_value / select_text) which works on occluded windows.`
+      );
+      error.code = "FOREGROUND_FAILED";
+      throw error;
+    }
     const rest = { ...args };
     delete rest.hwnd;
     return runAction(name, rest);
@@ -898,14 +949,14 @@ export const TOOLS = [
     name: "screen_info",
     label: "Screen Info",
     description:
-      "Get the current display layout: virtual screen bounds (all monitors), primary screen size, cursor position, and foreground window title/hwnd. Call this first to learn the coordinate system before moving the mouse.",
+      "Display layout: virtual screen bounds, primary size, cursor position, foreground window. window_list already reports screen + cursor, so use this only when you need the primary-screen size.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "screenshot",
     label: "Screenshot",
     description:
-      "Capture the screen (default: full virtual screen across all monitors) and save a PNG. Optionally crop a region with x/y/width/height. Pass hwnd to capture ONE window instead: it uses PrintWindow(PW_RENDERFULLCONTENT) first, so a window hidden behind another window still renders; the result reports method (printwindow|screen|none) and blank so you can tell which path was taken. Returns the absolute PNG path and dimensions - read the file to see the image.",
+      "Capture the screen (or ONE window with hwnd) and ATTACH the PNG to this result, so you can see it with no second tool call. Use it when the UI tree is empty or useless (games, images, custom-painted UI); for standard apps prefer get_ui_tree, which is pixel-accurate and far cheaper. With hwnd the capture uses PrintWindow, so an occluded window still renders, and x/y/width/height crop RELATIVE TO THE WINDOW's top-left - an out-of-bounds crop is an error, never a silent full capture. Large captures are downscaled and the result reports image.scale: take coordinates from the UIA rect, not from the picture.",
     parameters: {
       type: "object",
       properties: {
@@ -944,7 +995,7 @@ export const TOOLS = [
       properties: {
         ...posXY,
         button: { type: "string", enum: ["left", "right", "middle"], description: "Button (default: left)" },
-        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground first. If it cannot be focused the click is NOT sent (FOREGROUND_FAILED)" },
         clicks: { type: "integer", description: "1 = single, 2 = double click" },
       },
       additionalProperties: false,
@@ -959,6 +1010,7 @@ export const TOOLS = [
       properties: {
         ...posXY,
         button: { type: "string", enum: ["left", "right", "middle"], description: "Button (default: left)" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
       },
       additionalProperties: false,
     },
@@ -972,6 +1024,7 @@ export const TOOLS = [
       properties: {
         ...posXY,
         button: { type: "string", enum: ["left", "right", "middle"], description: "Button (default: left)" },
+        hwnd: { type: "integer", description: "Optional window handle: bring this window to the foreground before the action" },
       },
       additionalProperties: false,
     },
@@ -1018,7 +1071,7 @@ export const TOOLS = [
       properties: {
         text: { type: "string", description: "Text to type" },
         interval_ms: { type: "integer", description: "Delay between keystrokes (default 5)" },
-        hwnd: { type: "integer", description: "Window that must be focused before typing (recommended)" },
+        hwnd: { type: "integer", description: "Window that must be focused before typing - always pass it: without hwnd the text goes to whatever window happens to be in front" },
       },
       required: ["text"],
       additionalProperties: false,
@@ -1034,7 +1087,7 @@ export const TOOLS = [
       properties: {
         keys: { type: "array", items: { type: "string" }, description: "Keys pressed together" },
         key: { type: "string", description: "Single key (alternative to keys)" },
-        hwnd: { type: "integer", description: "Window that must be focused before pressing (recommended)" },
+        hwnd: { type: "integer", description: "Window that must be focused before pressing - always pass it: without hwnd the keys go to whatever window happens to be in front" },
       },
       additionalProperties: false,
     },
@@ -1081,13 +1134,21 @@ export const TOOLS = [
   {
     name: "window_list",
     label: "Window List",
-    description: "List visible windows with their titles, hwnds, pids and screen rectangles. Useful to find a window to activate.",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
+    description:
+      "List drivable top-level windows with hwnd, title, pid, process_name, rect, class, foreground and z_order (0 = topmost), plus the virtual screen bounds and cursor position. Rows are in z-order, so the first match is the one on top. Identify a window by hwnd or exact title, never by pid: one process can own several windows, and a UWP app (class ApplicationFrameWindow) is owned by ApplicationFrameHost rather than by the app itself. Omitted by default because they cannot be seen or driven: minimized windows (bogus off-screen rect), shell surfaces (desktop/taskbar classes) and full-screen click-through overlays such as Windows 'Click to Do' - pass include_minimized / include_shell to list them.",
+    parameters: {
+      type: "object",
+      properties: {
+        include_minimized: { type: "boolean", description: "Include minimized windows (default false)" },
+        include_shell: { type: "boolean", description: "Include desktop shell windows and full-screen click-through overlays (default false)" },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "window_activate",
     label: "Window Activate",
-    description: "Bring a window to the foreground by title substring or hwnd.",
+    description: "Bring a window to the foreground by title substring or hwnd. Ordinary windows are pre-empted reliably even when another app owns the foreground; the result says foreground:true/false, and false means it could not be taken (an elevated or protected window is in front) - in that case drive the window through UI Automation (perform_action / set_value / select_text) instead of pixels.",
     parameters: {
       type: "object",
       properties: {
@@ -1101,7 +1162,7 @@ export const TOOLS = [
     name: "get_ui_tree",
     label: "Get UI Tree",
     description:
-      "Get the accessibility tree (UI Automation) of a window as a flat list: id, parent, path (stable index path like 0.2.5.1), name, type, rect [left,top,right,bottom], enabled, clickable. Fast, token-cheap and pixel-accurate - prefer this over screenshot for standard desktop apps. By default decorative nodes (no name, not clickable, not a container) are dropped; use filter for strict control, or summary:true for a compact high-level structure. stats shows walked/clickable/named counts. Pass the previous call's hash to skip the element list when nothing changed (changed:false, elements:[]). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
+      "PREFER THIS over screenshot for standard desktop apps: the accessibility tree of a window as a flat list, pixel-accurate and token-cheap. Each element carries id, parent, path, automation_id (stable - prefer it for locators), name, type, rect [left,top,right,bottom], enabled, clickable, plus VALUE AND STATE so an action can be verified without looking at a picture. Read `text` for what the element shows: it is the ValuePattern content when the element has one, otherwise its name, so a single field works for a text box, a label and a Calculator display alike. `value` (capped at 200 chars, value_truncated when longer), editable, toggle_state, expanded and selected are there too; a password field reports password:true and no value. Decorative nodes are dropped by default; summary:true gives a compact high-level structure. Pass the previous call's hash to get changed:false and an empty elements array when nothing moved (the hash covers values and states, so a successful write always changes it). Fall back to screenshot when the tree is empty or useless (games, custom-painted UI).",
     parameters: {
       type: "object",
       properties: {
@@ -1112,7 +1173,8 @@ export const TOOLS = [
         max_walk: { type: "integer", description: "Max nodes walked (default 3000)" },
         filter: { type: "string", description: "Comma list: clickable, enabled, named, visible, or control types e.g. 'Button,MenuItem'" },
         summary: { type: "boolean", description: "Compact mode: high-level containers + clickable/named leaves only" },
-        include_ids: { type: "boolean", description: "Include automation_id and class name (more verbose)" },
+        include_ids: { type: "boolean", description: "Also include the control class name (automation_id is always included)" },
+        include_values: { type: "boolean", description: "Include value/state fields (default true); set false for a leaner tree on very large windows" },
         hash: { type: "string", description: "Hash from a previous call; if unchanged, elements are omitted" },
       },
       additionalProperties: false,
@@ -1122,7 +1184,7 @@ export const TOOLS = [
     name: "get_ui_element",
     label: "Get UI Element",
     description:
-      "Locate a UI element by stable locator and return its FRESH geometry. Use path (from get_ui_tree, e.g. '0.2.5.1') for the most robust re-location after the UI moved, or automation_id / name (+ optional type) as fallback. Click using the returned rect center rather than stale coordinates.",
+      "PROBE: locate a UI element by locator and return its fresh geometry plus value/state, including `text` (what the element shows). A miss returns {found:false} as a SUCCESS, not an error - it tells you whether the element exists, not that you may act on it. Prefer automation_id (stable across layout changes); path (e.g. '0.2.5.1') only holds within the observation that produced it; name (+ optional type) is the last resort. Click using the returned rect centre rather than stale coordinates.",
     parameters: {
       type: "object",
       properties: {
@@ -1139,11 +1201,12 @@ export const TOOLS = [
     name: "get_screen_elements",
     label: "Get Screen Elements",
     description:
-      "Fused perception: UI Automation tree + OCR in one call. UIA elements get OCR text filled in when their Name is empty (common for custom-painted text), and OCR lines not covered by any element are returned separately as ocr_only. Use when a window mixes standard controls with text that UIA cannot see. More expensive than get_ui_tree alone (includes OCR).",
+      "Fused perception: UI Automation tree + OCR in one call. UIA elements get OCR text filled in when their Name is empty (common for custom-painted text), and OCR lines not covered by any element come back as ocr_only. Both arrays are in the same physical-pixel space as get_ui_tree rects (the result says coordinate_space), so an ocr_only box can be clicked by its centre. Use when a window mixes standard controls with text UIA cannot see; more expensive than get_ui_tree alone.",
     parameters: {
       type: "object",
       properties: {
         hwnd: { type: "integer", description: "Window handle (default: foreground window)" },
+        lang: { type: "string", description: "OCR language tag, e.g. zh-Hans (default: user profile languages). The result reports ocr_language, so mangled text tells you what to retry with." },
       },
       additionalProperties: false,
     },
@@ -1171,7 +1234,7 @@ export const TOOLS = [
     name: "ocr_screen",
     label: "OCR Screen",
     description:
-      "Recognize text on screen (or in a region) using the built-in Windows OCR engine and return lines with bounding boxes. Cheaper than a screenshot when only text matters; combine with get_ui_tree when the UI tree is unavailable (images, games, custom-painted UI).",
+      "Recognize text on screen (or in a region) with the built-in Windows OCR engine and return lines with bounding boxes. Boxes are in the same physical-pixel screen space as get_ui_tree rects (the result says coordinate_space), so a line's box can be clicked by its centre; OCR of an image FILE instead reports image-pixels. Cheaper than a screenshot when only text matters; use it when the UI tree cannot see the text (images, games, custom-painted UI).",
     parameters: {
       type: "object",
       properties: {
@@ -1189,7 +1252,7 @@ export const TOOLS = [
     name: "click_element",
     label: "Click Element",
     description:
-      "High-level click: locate a UI element by locator, refresh its coordinates, and click it in one call. Locator priority: path (most robust, from get_ui_tree) > automation_id > name+type. Use this instead of manual get_ui_element + mouse_click sequences.",
+      "Click a UI element by locator in one call - use this instead of get_ui_element + mouse_click. Locator priority: automation_id > path (valid only for the observation that produced it) > name+type. located carries the element's value/state at click time, after carries it right after the click (a toggle flips, a button may rename itself); effects on OTHER elements still need a fresh observation, and a button that ADDS something (a new tab, a new row) reports only its own state in after - re-observe to see what appeared. Fail-closed: if the element's window is not in front the click is NOT sent and you get FOREGROUND_FAILED - use perform_action {action:'invoke'}, which works on occluded windows.",
     parameters: {
       type: "object",
       properties: {
@@ -1208,7 +1271,7 @@ export const TOOLS = [
     name: "window_state",
     label: "Window State",
     description:
-      "One-shot observation of a window: identity (hwnd, title) plus its accessibility tree, and optionally a window screenshot that also works when the window is occluded. Prefer this over separate window_list + get_ui_tree + screenshot calls when you are about to act on one window.",
+      "One observation of a window: identity (hwnd, title) plus its accessibility tree (elements carry automation_id, value and state). With screenshot:true the window image is attached to the result too, occluded windows included. Prefer this over separate window_list + get_ui_tree + screenshot calls when you are about to act on one window.",
     parameters: {
       type: "object",
       properties: {
@@ -1227,7 +1290,7 @@ export const TOOLS = [
     name: "set_value",
     label: "Set Value",
     description:
-      "Replace an editable element's value through UI Automation (ValuePattern) in one call - no click, no keystrokes, works on occluded windows. Use it for text fields, search boxes, combo entries and spin boxes instead of click_element + key_type.",
+      "Replace an editable element's value through UI Automation in one call - no click, no keystrokes, works on occluded windows. Use it for text fields, search boxes, combo entries and spin boxes instead of click_element + key_type. Returns the value READ BACK from the control: matched:true means it equals what you wrote, matched:false means the app refused or rewrote it, so continue from the returned value. A read-only element fails with an explicit error.",
     parameters: {
       type: "object",
       properties: {
@@ -1246,7 +1309,7 @@ export const TOOLS = [
     name: "perform_action",
     label: "Perform Action",
     description:
-      "Invoke a UI Automation pattern on an element instead of clicking pixels: invoke (press a button/menu item), expand/collapse (tree, combo box), toggle (checkbox), select (list or tab item), focus, scroll-up/down/left/right. Moves no mouse and works on occluded windows; on failure the error lists the patterns the element does support.",
+      "Invoke a UI Automation pattern on an element instead of clicking pixels: invoke (press a button/menu item), expand/collapse (tree, combo box), toggle (checkbox), select (list or tab item), focus, scroll-up/down/left/right. Moves no mouse and works on occluded windows; on failure the error lists the patterns the element does support. Returns state: the element's text/value/toggle_state/expanded/selected/focused AFTER the action, so verifying it needs no extra observation call.",
     parameters: {
       type: "object",
       properties: {
@@ -1269,7 +1332,7 @@ export const TOOLS = [
     name: "select_text",
     label: "Select Text",
     description:
-      "Select a substring inside a text-bearing element through TextPattern (find + select), returning the selected text. Use it before copy, or to replace a field's content precisely without dragging the mouse.",
+      "Select a substring inside a text-bearing element through TextPattern (find + select), returning the selected text plus where it sits (offset/length) and a preview of the document, so the selection can be verified without the clipboard. Use it before copy, or to replace a field's content precisely without dragging the mouse.",
     parameters: {
       type: "object",
       properties: {
@@ -1289,7 +1352,7 @@ export const TOOLS = [
     name: "paste",
     label: "Paste Text",
     description:
-      "Insert text atomically through the clipboard (Ctrl+V), then restore the previous clipboard content. Prefer this over key_type for multi-line text and for editors that submit on Enter, because a paste is one insertion instead of N keystrokes.",
+      "Insert text atomically through the clipboard (Ctrl+V), then restore the previous clipboard content. Prefer this over key_type for multi-line text, CJK, and editors that submit on Enter: one insertion instead of N keystrokes. It writes the clipboard internally and puts the old content back (the result reports clipboard_restored), so it is an INPUT tool, not a way to verify anything - verify by reading the element's text.",
     parameters: {
       type: "object",
       properties: {
